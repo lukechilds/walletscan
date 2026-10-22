@@ -236,7 +236,6 @@ def speed():
             continue
         out.append(f"| {label} | {what} | {t:.1f} s | {size / 2**20 / t:,.0f} MiB/s | {mem / 1024:,.0f} MiB |")
         times.setdefault(tool.split("-")[0], f"{t:.1f} s")
-    times["walletscan"] += f" ({median('walletscan-j1', 0):.0f} s with `-j 1`)"
     times["walletfinder"] += " (its files)"
     a = median("walletscan-analyze", 0)
     out.append(f"\nwalletscan-analyze took {a:.1f} s on the hits. Median of {len(rounds)} runs.")
