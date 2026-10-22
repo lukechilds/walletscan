@@ -285,27 +285,38 @@ static void index_sigs(void)
     }
 }
 
+/* Report every signature that starts at buf[i]. */
+static void sig_check(const uint8_t *buf, size_t len, size_t i, uint64_t base, uint64_t own_lo, uint64_t own_hi)
+{
+    uint64_t off = base + i;
+    if (off < own_lo || off >= own_hi) return;
+    for (size_t j = 0; j < nby_first[buf[i]]; j++) {
+        const signature_t *s = &sigs[by_first[buf[i]][j]];
+        if (s->len > len - i || memcmp(buf + i, s->pat, s->len)) continue;
+        size_t a = i > s->before ? i - s->before : 0;
+        size_t b = i + s->len + s->after;
+        if (b > len) b = len;
+        char *d = s->fmt == HEX ? hexdump(buf, a, b) : textdump(buf, a, b);
+        char *pl = malloc(strlen(d) + 32);
+        sprintf(pl, "%zu\t%s", i - a, d);   /* match position within context */
+        emit(off, s->name, pl);
+        free(pl);
+        free(d);
+    }
+}
+
+static int prefix2_has(unsigned key)
+{
+    return prefix2[key >> 3] & (1 << (key & 7));
+}
+
 static void scan_sigs(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
 {
-    for (size_t i = 0; i < len; i++) {
-        unsigned key = buf[i] | (i + 1 < len ? buf[i + 1] : 0) << 8;
-        if (!(prefix2[key >> 3] & (1 << (key & 7)))) continue;
-        uint64_t off = base + i;
-        if (off < own_lo || off >= own_hi) continue;
-        for (size_t j = 0; j < nby_first[buf[i]]; j++) {
-            const signature_t *s = &sigs[by_first[buf[i]][j]];
-            if (s->len > len - i || memcmp(buf + i, s->pat, s->len)) continue;
-            size_t a = i > s->before ? i - s->before : 0;
-            size_t b = i + s->len + s->after;
-            if (b > len) b = len;
-            char *d = s->fmt == HEX ? hexdump(buf, a, b) : textdump(buf, a, b);
-            char *pl = malloc(strlen(d) + 32);
-            sprintf(pl, "%zu\t%s", i - a, d);   /* match position within context */
-            emit(off, s->name, pl);
-            free(pl);
-            free(d);
-        }
-    }
+    if (!len) return;
+    for (size_t i = 0; i + 1 < len; i++)
+        if (__builtin_expect(prefix2_has(buf[i] | buf[i + 1] << 8), 0))
+            sig_check(buf, len, i, base, own_lo, own_hi);
+    if (prefix2_has(buf[len - 1])) sig_check(buf, len, len - 1, base, own_lo, own_hi);
 }
 
 /* ---- base58 ------------------------------------------------------------ */
