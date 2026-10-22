@@ -350,7 +350,7 @@ static void scan_sigs_scalar(const uint8_t *buf, size_t from, size_t len, uint64
  */
 #define TEDDY_LEN 4
 static uint8_t teddy_lo[TEDDY_LEN][16], teddy_hi[TEDDY_LEN][16];
-static int teddy_ok;   /* the CPU can do it */
+static int teddy_ok;   /* the CPU can do it: 1 for 16 bytes at a time, 2 for 32 (AVX2) */
 
 /* Rough share of each byte value on a disk, to keep buckets from matching common bytes. */
 static double byte_weight(unsigned b)
@@ -388,7 +388,8 @@ static void teddy_add(uint8_t lo[TEDDY_LEN][16], uint8_t hi[TEDDY_LEN][16], cons
 
 static void teddy_init(void)
 {
-    if (!simd_available() || getenv("WALLETSCAN_NO_SIMD")) return;   /* the tests compare both */
+    int level = simd_available();
+    if (!level || getenv("WALLETSCAN_NO_SIMD")) return;   /* the tests compare both */
     /* Signatures with the same first byte share a bucket (sig_check looks them all up
        anyway). Each group goes where it adds the fewest false matches. */
     for (unsigned first = 0; first < 256; first++) {
@@ -406,7 +407,7 @@ static void teddy_init(void)
         }
         for (size_t j = 0; j < nby_first[first]; j++) teddy_add(teddy_lo, teddy_hi, &sigs[by_first[first][j]], 1 << best);
     }
-    teddy_ok = 1;
+    teddy_ok = level;
 }
 
 /* Check the candidate positions (non-zero bytes of m) of the 16 starting at buf[i]. */
@@ -452,7 +453,7 @@ static size_t scan_sigs_simd(const uint8_t *buf, size_t len, uint64_t base, uint
 #elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 
-static int simd_available(void) { return __builtin_cpu_supports("ssse3"); }
+static int simd_available(void) { return __builtin_cpu_supports("avx2") ? 2 : __builtin_cpu_supports("ssse3"); }
 
 __attribute__((target("avx2")))
 static size_t scan_sigs_avx2(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
@@ -507,9 +508,7 @@ static size_t scan_sigs_ssse3(const uint8_t *buf, size_t len, uint64_t base, uin
 
 static size_t scan_sigs_simd(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
 {
-    static int avx2 = -1;
-    if (avx2 < 0) avx2 = __builtin_cpu_supports("avx2");
-    return avx2 ? scan_sigs_avx2(buf, len, base, own_lo, own_hi) : scan_sigs_ssse3(buf, len, base, own_lo, own_hi);
+    return teddy_ok == 2 ? scan_sigs_avx2(buf, len, base, own_lo, own_hi) : scan_sigs_ssse3(buf, len, base, own_lo, own_hi);
 }
 
 #else
