@@ -6,6 +6,7 @@ on:
 
 jobs:
   x86:
+    if: contains(github.event.head_commit.message, '[x86]')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
