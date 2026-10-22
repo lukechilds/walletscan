@@ -2,9 +2,9 @@
 """
 Score the benchmark results in <work dir> and print the README tables.
 
-  ✓  the key, seed or decrypted wallet is in the tool's output
-  ◐  the wallet or key was found but not opened
-  ✗  missed
+  ✅  the key, seed or decrypted wallet is in the tool's output
+  🟡  the wallet or key was found but not opened
+  ❌  missed
 """
 import glob
 import hashlib
@@ -86,7 +86,7 @@ def file_at(offset):
 
 
 def cell(status, n=None):
-    return {"y": "✓", "p": "◐", "n": "✗"}[status] + (f" {n}" if n is not None else "")
+    return {"y": "✅", "p": "🟡", "n": "❌"}[status] + (f" {n}" if n is not None else "")
 
 
 def score_walletscan(s):
@@ -192,9 +192,9 @@ def detection(times):
         gone = sum(v != "n" for v in scores["deleted"][t][0].values())
         cells.append(f"{gone} of {live}" if live else "–")
         if gone == live and live:
-            cells[-1] = f"✓ all {live}"
+            cells[-1] = f"✅ all {live}"
         elif live:
-            cells[-1] = f"{'✗' if gone == 0 else '◐'} {gone} of {live}"
+            cells[-1] = f"{'❌' if gone == 0 else '🟡'} {gone} of {live}"
     print("| **Still found after the files are deleted** | " + " | ".join(cells) + " |")
     if times:
         print("| **Time to search a 3.5 GiB disk** | " + " | ".join(times.get(t, "–") for t in TOOLS) + " |")

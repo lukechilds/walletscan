@@ -137,27 +137,27 @@ walletscan compared with the most popular open source tools for finding lost Bit
 
 The test disk is a 64 MiB ext4 file system with one of each wallet and key type on it: real wallets from BTCRecover's test suite, two Bitcoin Core wallets with 100 keys each made with pywallet, and generated keys and seeds. Every tool is given the passwords. Then all the files are deleted and the tools run again. walletfinder only reads files, so it gets the files themselves.
 
-✓ the key, seed or decrypted wallet is in the output, ◐ found but not opened, ✗ missed.
+✅ the key, seed or decrypted wallet is in the output, 🟡 found but not opened, ❌ missed.
 
 | Test file | walletscan | pywallet | keyhunter | walletfinder |
 |---|---|---|---|---|
-| Bitcoin Core wallet, unencrypted, uncompressed keys (2010) | ✓ 100/100 | ✓ 94/100 | ✓ 100/100 | ✗ |
-| Bitcoin Core wallet, unencrypted, compressed keys (2012) | ✓ 100/100 | ✓ 92/100 | ✗ | ✗ |
-| Bitcoin Core wallet, encrypted | ✓ 201 keys | ✓ 201 keys | ✗ | ◐ |
-| Electrum 1.x wallet | ✓ | ✗ | ✗ | ◐ |
-| Electrum 2.7 wallet | ✓ | ✗ | ✗ | ◐ |
-| Electrum 4 wallet | ✓ | ✗ | ✗ | ✓ |
-| blockchain.info wallet backup (2012) | ✓ | ✗ | ✗ | ◐ |
-| blockchain.info wallet backup, with second password | ✓ | ✗ | ✗ | ◐ |
-| MultiBit private key backup | ✓ | ✗ | ✗ | ◐ |
-| BIP39 seed (12 words) in a text file | ✓ | ✗ | ✗ | ✗ |
-| BIP39 seed (24 words) as a numbered list | ✓ | ✗ | ✗ | ✓ |
-| WIF private key | ✓ | ✗ | ✗ | ✓ |
-| WIF private key in a UTF-16 text file | ✓ | ✗ | ✗ | ✗ |
-| WIF private key inside a zip file | ✓ | ✗ | ✗ | ✗ |
-| BIP38 encrypted private key | ✓ | ✗ | ✗ | ✓ |
-| BIP32 extended private key (xprv) | ✓ | ✗ | ✗ | ✓ |
-| **Still found after the files are deleted** | ◐ 15 of 16 | ✓ all 3 | ✓ all 1 | ✗ 0 of 11 |
+| Bitcoin Core wallet, unencrypted, uncompressed keys (2010) | ✅ 100/100 | ✅ 94/100 | ✅ 100/100 | ❌ |
+| Bitcoin Core wallet, unencrypted, compressed keys (2012) | ✅ 100/100 | ✅ 92/100 | ❌ | ❌ |
+| Bitcoin Core wallet, encrypted | ✅ 201 keys | ✅ 201 keys | ❌ | 🟡 |
+| Electrum 1.x wallet | ✅ | ❌ | ❌ | 🟡 |
+| Electrum 2.7 wallet | ✅ | ❌ | ❌ | 🟡 |
+| Electrum 4 wallet | ✅ | ❌ | ❌ | ✅ |
+| blockchain.info wallet backup (2012) | ✅ | ❌ | ❌ | 🟡 |
+| blockchain.info wallet backup, with second password | ✅ | ❌ | ❌ | 🟡 |
+| MultiBit private key backup | ✅ | ❌ | ❌ | 🟡 |
+| BIP39 seed (12 words) in a text file | ✅ | ❌ | ❌ | ❌ |
+| BIP39 seed (24 words) as a numbered list | ✅ | ❌ | ❌ | ✅ |
+| WIF private key | ✅ | ❌ | ❌ | ✅ |
+| WIF private key in a UTF-16 text file | ✅ | ❌ | ❌ | ❌ |
+| WIF private key inside a zip file | ✅ | ❌ | ❌ | ❌ |
+| BIP38 encrypted private key | ✅ | ❌ | ❌ | ✅ |
+| BIP32 extended private key (xprv) | ✅ | ❌ | ❌ | ✅ |
+| **Still found after the files are deleted** | 🟡 15 of 16 | ✅ all 3 | ✅ all 1 | ❌ 0 of 11 |
 | **Time to search a 3.5 GiB disk** | 1.3 s (14 s with `-j 1`) | 6.8 s | 0.6 s | 210.2 s (its files) |
 
 - pywallet reads the bytes after each `key` record, but Berkeley DB stores a record's value before its key, so it gets each key from the next record and misses the last one on every page. When every encrypted key decrypts it also drops the unencrypted keys it found, so it's shown with its best result from runs with and without passwords.
