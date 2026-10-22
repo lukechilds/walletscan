@@ -29,6 +29,7 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <linux/fs.h>
+#include <sys/sysmacros.h>
 #endif
 #ifdef __APPLE__
 #include <sys/disk.h>
@@ -962,6 +963,31 @@ static uint64_t input_size(int fd)
     return end > 0 ? (uint64_t)end : 0;
 }
 
+/*
+ * Whether the input is a spinning disk (Linux only; the kernel's guess, which
+ * also says yes for most virtual disks). Threads reading different parts of it
+ * at once make it seek, and one thread keeps up with any spinning disk.
+ */
+static int is_rotational(int fd)
+{
+#ifdef __linux__
+    struct stat st;
+    if (fstat(fd, &st) < 0 || !S_ISBLK(st.st_mode)) return 0;
+    char path[96];
+    for (int part = 0; part < 2; part++) {   /* a partition's flag is on its disk */
+        snprintf(path, sizeof(path), "/sys/dev/block/%u:%u/%squeue/rotational", major(st.st_rdev),
+                 minor(st.st_rdev), part ? "../" : "");
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        int c = fgetc(f);
+        fclose(f);
+        return c == '1';
+    }
+#endif
+    (void)fd;
+    return 0;
+}
+
 static void add_range(uint64_t a, uint64_t b)
 {
     static size_t cap;
@@ -1029,7 +1055,7 @@ static void show_help(void)
            "\n"
            "Options:\n"
            "  -o   Write hits to a file instead of stdout\n"
-           "  -j   Number of scan threads [number of CPUs]\n"
+           "  -j   Number of scan threads [number of CPUs, 1 for spinning disks]\n"
            "  -r   Only scan the byte ranges listed in a file (\"start end\" per line)\n"
            "  -p   Also search for the patterns in a file (can be repeated)\n"
            "  -P   Only search for -p patterns, disable the built-in detectors\n"
@@ -1068,13 +1094,13 @@ int main(int argc, char **argv)
     const char *out_path = NULL, *ranges_path = NULL;
     const char **pattern_files = calloc(argc, sizeof(char *));
     const char **word_files = calloc(argc, sizeof(char *));
-    int npattern_files = 0, nword_files = 0, quiet = 0, opt;
+    int npattern_files = 0, nword_files = 0, quiet = 0, threads_set = 0, opt;
     long nthreads = sysconf(_SC_NPROCESSORS_ONLN);
 
     while ((opt = getopt(argc, argv, "ho:j:r:p:Pw:m:q")) != -1) {
         switch (opt) {
         case 'o': out_path = optarg; break;
-        case 'j': nthreads = atol(optarg); break;
+        case 'j': nthreads = atol(optarg); threads_set = 1; break;
         case 'r': ranges_path = optarg; break;
         case 'p': pattern_files[npattern_files++] = optarg; break;
         case 'P': patterns_only = 1; break;
@@ -1114,6 +1140,10 @@ int main(int argc, char **argv)
 
     in_fd = open(input, O_RDONLY);
     if (in_fd < 0) { perror(input); return 1; }
+    if (!threads_set && nthreads > 1 && is_rotational(in_fd)) {
+        nthreads = 1;
+        if (!quiet) fprintf(stderr, "Spinning disk: reading it front to back with one thread (-j to change)\n");
+    }
 
     if (ranges_path) {
         FILE *rf = fopen(ranges_path, "r");

@@ -27,7 +27,7 @@ private keys and seed phrases. The input is only ever opened read-only.
 
 Options:
   -o   Write hits to a file instead of stdout
-  -j   Number of scan threads [number of CPUs]
+  -j   Number of scan threads [number of CPUs, 1 for spinning disks]
   -r   Only scan the byte ranges listed in a file ("start end" per line)
   -p   Also search for the patterns in a file (can be repeated)
   -P   Only search for -p patterns, disable the built-in detectors
@@ -244,7 +244,7 @@ On a real disk expect thousands of blocks and hundreds of MiB of RAM. Some "bloc
 
 - **Image failing disks first.** Don't hammer a dying disk with scans, copy it once with [`ddrescue`](https://www.gnu.org/software/ddrescue/) and scan the image.
 - **Scan the whole disk**, not a partition. Old partitions, unpartitioned space and other operating systems' swap all hold data.
-- **Use `-j 1` for spinning disks and external drives.** Parallel reads make spinning disks seek constantly, and some USB/Thunderbolt enclosures don't cope well with many outstanding reads. On SSDs and local images the default of one thread per CPU is fastest.
+- **Use `-j 1` for spinning disks and external drives.** Parallel reads make spinning disks seek constantly, and some USB/Thunderbolt enclosures don't cope well with many outstanding reads. One thread reads faster than any spinning disk, and on Linux walletscan uses one by itself when the kernel says the disk spins. On SSDs and local images the default of one thread per CPU is fastest.
 - **Virtual disk images** (qcow2, vmdk, vdi) can be exposed read-only on Linux with `qemu-nbd --read-only --connect /dev/nbd0 disk.qcow2`. To skip the unallocated parts of a sparse image, pass its allocated ranges with `-r`:
 
   ```shell
