@@ -84,6 +84,16 @@ offset=$(awk -F'\t' '$2 == "wif_compressed" {print $1; exit}' "$tmp/unpacked.tsv
 extras/unpack-archives -o "$tmp/unpacked" -l "${offset:-0}" >"$tmp/lookup.txt" || true
 expect lookup.txt "backup.zip :: keys/paper-wallet.txt"
 
+# The SIMD signature search must find exactly what the plain one does.
+python3 bench/make-fuzz.py "$tmp/fuzz.bin" wordlists/bip39-english.txt 16777216
+./walletscan -q -p patterns/footprint.txt -o "$tmp/simd.tsv" "$tmp/fuzz.bin"
+WALLETSCAN_NO_SIMD=1 ./walletscan -q -p patterns/footprint.txt -o "$tmp/plain.tsv" "$tmp/fuzz.bin"
+if [ -s "$tmp/simd.tsv" ] && cmp -s <(sort "$tmp/simd.tsv") <(sort "$tmp/plain.tsv"); then
+  echo "ok    SIMD and plain signature search agree ($(wc -l < "$tmp/simd.tsv") hits)"
+else
+  echo "FAIL  SIMD and plain signature search disagree"; failures=$((failures + 1))
+fi
+
 if [ "$failures" -gt 0 ]; then
   echo "$failures checks failed"
   exit 1

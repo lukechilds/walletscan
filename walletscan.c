@@ -310,13 +310,202 @@ static int prefix2_has(unsigned key)
     return prefix2[key >> 3] & (1 << (key & 7));
 }
 
-static void scan_sigs(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
+/* Byte-at-a-time: the first two bytes must be a signature's (or one byte, at the end). */
+static void scan_sigs_scalar(const uint8_t *buf, size_t from, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
 {
-    if (!len) return;
-    for (size_t i = 0; i + 1 < len; i++)
+    if (from >= len) return;
+    for (size_t i = from; i + 1 < len; i++)
         if (__builtin_expect(prefix2_has(buf[i] | buf[i + 1] << 8), 0))
             sig_check(buf, len, i, base, own_lo, own_hi);
     if (prefix2_has(buf[len - 1])) sig_check(buf, len, len - 1, base, own_lo, own_hi);
+}
+
+/*
+ * SIMD prefilter ("Teddy", from Hyperscan). Signatures go into 8 buckets, one
+ * bit each, and for each of their first TEDDY_LEN bytes the bucket bit is set
+ * in a 16-entry table for the byte's low nibble and one for its high nibble.
+ * Looking both nibbles of 16 bytes up at once (pshufb / tbl) and ANDing the
+ * results says, for 16 positions at a time, which buckets could start there.
+ * Positions with any bit left are checked properly. A signature shorter than
+ * TEDDY_LEN sets its bit for every byte past its end.
+ */
+#define TEDDY_LEN 4
+static uint8_t teddy_lo[TEDDY_LEN][16], teddy_hi[TEDDY_LEN][16];
+static int teddy_ok;   /* the CPU can do it */
+
+/* Rough share of each byte value on a disk, to keep buckets from matching common bytes. */
+static double byte_weight(unsigned b)
+{
+    if (b == 0) return 64;
+    if (b == 0xff || b == ' ' || b == '\n') return 8;
+    if ((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) return 3;
+    if (b >= 0x20 && b < 0x7f) return 1.5;
+    return 1;
+}
+
+static double teddy_cost(uint8_t lo[TEDDY_LEN][16], uint8_t hi[TEDDY_LEN][16], uint8_t bit)
+{
+    double cost = 1;
+    for (int k = 0; k < TEDDY_LEN; k++) {
+        double w = 0;
+        for (unsigned b = 0; b < 256; b++)
+            if (lo[k][b & 15] & hi[k][b >> 4] & bit) w += byte_weight(b);
+        cost *= w / 512;
+    }
+    return cost;
+}
+
+static int simd_available(void);
+
+static void teddy_add(uint8_t lo[TEDDY_LEN][16], uint8_t hi[TEDDY_LEN][16], const signature_t *s, uint8_t bit)
+{
+    const uint8_t *p = (const uint8_t *)s->pat;
+    for (size_t t = 0; t < TEDDY_LEN; t++)
+        for (unsigned n = 0; n < 16; n++) {
+            if (t >= s->len || (p[t] & 15) == n) lo[t][n] |= bit;
+            if (t >= s->len || (p[t] >> 4) == n) hi[t][n] |= bit;
+        }
+}
+
+static void teddy_init(void)
+{
+    if (!simd_available() || getenv("WALLETSCAN_NO_SIMD")) return;   /* the tests compare both */
+    /* Signatures with the same first byte share a bucket (sig_check looks them all up
+       anyway). Each group goes where it adds the fewest false matches. */
+    for (unsigned first = 0; first < 256; first++) {
+        if (!nby_first[first]) continue;
+        int best = 0;
+        double best_cost = 0;
+        for (int bucket = 0; bucket < 8; bucket++) {
+            uint8_t lo[TEDDY_LEN][16], hi[TEDDY_LEN][16], bit = 1 << bucket;
+            memcpy(lo, teddy_lo, sizeof(lo));
+            memcpy(hi, teddy_hi, sizeof(hi));
+            double before = teddy_cost(lo, hi, bit);
+            for (size_t j = 0; j < nby_first[first]; j++) teddy_add(lo, hi, &sigs[by_first[first][j]], bit);
+            double cost = teddy_cost(lo, hi, bit) - before;
+            if (bucket == 0 || cost < best_cost) { best = bucket; best_cost = cost; }
+        }
+        for (size_t j = 0; j < nby_first[first]; j++) teddy_add(teddy_lo, teddy_hi, &sigs[by_first[first][j]], 1 << best);
+    }
+    teddy_ok = 1;
+}
+
+/* Check the candidate positions (non-zero bytes of m) of the 16 starting at buf[i]. */
+static void teddy_hits(const uint8_t m[16], const uint8_t *buf, size_t len, size_t i, uint64_t base,
+                       uint64_t own_lo, uint64_t own_hi)
+{
+    for (int j = 0; j < 16; j++)
+        if (m[j]) sig_check(buf, len, i + j, base, own_lo, own_hi);
+}
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+
+static int simd_available(void) { return 1; }
+
+static inline uint8x16_t teddy_step(const uint8_t *p, const uint8x16_t lo[TEDDY_LEN], const uint8x16_t hi[TEDDY_LEN])
+{
+    const uint8x16_t low = vdupq_n_u8(15);
+    uint8x16_t r = vdupq_n_u8(0xff);
+    for (int t = 0; t < TEDDY_LEN; t++) {
+        uint8x16_t v = vld1q_u8(p + t);
+        r = vandq_u8(r, vandq_u8(vqtbl1q_u8(lo[t], vandq_u8(v, low)), vqtbl1q_u8(hi[t], vshrq_n_u8(v, 4))));
+    }
+    return r;
+}
+
+static size_t scan_sigs_simd(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
+{
+    uint8x16_t lo[TEDDY_LEN], hi[TEDDY_LEN];
+    for (int t = 0; t < TEDDY_LEN; t++) { lo[t] = vld1q_u8(teddy_lo[t]); hi[t] = vld1q_u8(teddy_hi[t]); }
+    size_t i = 0;
+    for (; i + 64 + TEDDY_LEN - 1 <= len; i += 64) {
+        uint8x16_t a = teddy_step(buf + i, lo, hi), b = teddy_step(buf + i + 16, lo, hi);
+        uint8x16_t c = teddy_step(buf + i + 32, lo, hi), d = teddy_step(buf + i + 48, lo, hi);
+        if (__builtin_expect(!vmaxvq_u8(vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d))), 1)) continue;
+        uint8_t m[64];
+        vst1q_u8(m, a); vst1q_u8(m + 16, b); vst1q_u8(m + 32, c); vst1q_u8(m + 48, d);
+        for (int q = 0; q < 4; q++) teddy_hits(m + 16 * q, buf, len, i + 16 * q, base, own_lo, own_hi);
+    }
+    return i;
+}
+
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+
+static int simd_available(void) { return __builtin_cpu_supports("ssse3"); }
+
+__attribute__((target("avx2")))
+static size_t scan_sigs_avx2(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
+{
+    __m256i lo[TEDDY_LEN], hi[TEDDY_LEN];
+    const __m256i low = _mm256_set1_epi8(15);
+    for (int t = 0; t < TEDDY_LEN; t++) {
+        lo[t] = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)teddy_lo[t]));
+        hi[t] = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)teddy_hi[t]));
+    }
+    size_t i = 0;
+    for (; i + 32 + TEDDY_LEN - 1 <= len; i += 32) {
+        __m256i r = _mm256_set1_epi8(-1);
+        for (int t = 0; t < TEDDY_LEN; t++) {
+            __m256i v = _mm256_loadu_si256((const __m256i *)(buf + i + t));
+            r = _mm256_and_si256(r, _mm256_and_si256(_mm256_shuffle_epi8(lo[t], _mm256_and_si256(v, low)),
+                                    _mm256_shuffle_epi8(hi[t], _mm256_and_si256(_mm256_srli_epi16(v, 4), low))));
+        }
+        if (__builtin_expect(_mm256_testz_si256(r, r), 1)) continue;
+        uint8_t m[32];
+        _mm256_storeu_si256((__m256i *)m, r);
+        teddy_hits(m, buf, len, i, base, own_lo, own_hi);
+        teddy_hits(m + 16, buf, len, i + 16, base, own_lo, own_hi);
+    }
+    return i;
+}
+
+__attribute__((target("ssse3")))
+static size_t scan_sigs_ssse3(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
+{
+    __m128i lo[TEDDY_LEN], hi[TEDDY_LEN];
+    const __m128i low = _mm_set1_epi8(15), zero = _mm_setzero_si128();
+    for (int t = 0; t < TEDDY_LEN; t++) {
+        lo[t] = _mm_loadu_si128((const __m128i *)teddy_lo[t]);
+        hi[t] = _mm_loadu_si128((const __m128i *)teddy_hi[t]);
+    }
+    size_t i = 0;
+    for (; i + 16 + TEDDY_LEN - 1 <= len; i += 16) {
+        __m128i r = _mm_set1_epi8(-1);
+        for (int t = 0; t < TEDDY_LEN; t++) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(buf + i + t));
+            r = _mm_and_si128(r, _mm_and_si128(_mm_shuffle_epi8(lo[t], _mm_and_si128(v, low)),
+                                 _mm_shuffle_epi8(hi[t], _mm_and_si128(_mm_srli_epi16(v, 4), low))));
+        }
+        if (__builtin_expect(_mm_movemask_epi8(_mm_cmpeq_epi8(r, zero)) == 0xffff, 1)) continue;
+        uint8_t m[16];
+        _mm_storeu_si128((__m128i *)m, r);
+        teddy_hits(m, buf, len, i, base, own_lo, own_hi);
+    }
+    return i;
+}
+
+static size_t scan_sigs_simd(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
+{
+    static int avx2 = -1;
+    if (avx2 < 0) avx2 = __builtin_cpu_supports("avx2");
+    return avx2 ? scan_sigs_avx2(buf, len, base, own_lo, own_hi) : scan_sigs_ssse3(buf, len, base, own_lo, own_hi);
+}
+
+#else
+static int simd_available(void) { return 0; }
+static size_t scan_sigs_simd(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
+{
+    (void)buf; (void)len; (void)base; (void)own_lo; (void)own_hi;
+    return 0;
+}
+#endif
+
+static void scan_sigs(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
+{
+    size_t done = teddy_ok ? scan_sigs_simd(buf, len, base, own_lo, own_hi) : 0;
+    scan_sigs_scalar(buf, done, len, base, own_lo, own_hi);
 }
 
 /* ---- base58 ------------------------------------------------------------ */
@@ -861,6 +1050,7 @@ int main(int argc, char **argv)
     }
     for (int i = 0; i < npattern_files; i++) load_patterns(pattern_files[i]);
     index_sigs();
+    teddy_init();
 
     in_fd = open(input, O_RDONLY);
     if (in_fd < 0) { perror(input); return 1; }
