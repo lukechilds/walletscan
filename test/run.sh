@@ -94,6 +94,26 @@ else
   echo "FAIL  SIMD and plain signature search disagree"; failures=$((failures + 1))
 fi
 
+# Holes in a sparse file are skipped, with the same hits as reading every byte.
+python3 - "$tmp/fuzz.bin" "$tmp/sparse.bin" <<'PY'
+import random, sys
+r, src = random.Random(1), open(sys.argv[1], "rb").read()
+with open(sys.argv[2], "wb") as f:
+    for i in range(40):
+        f.seek(f.tell() + r.choice([1, 70000, 1 << 20]))
+        a = r.randrange(len(src))
+        f.write(src[a:a + r.choice([100, 5000, 70000])])
+    f.truncate(f.tell() + (1 << 20))
+PY
+cat "$tmp/sparse.bin" >"$tmp/dense.bin"
+./walletscan -q -o "$tmp/sparse.tsv" "$tmp/sparse.bin"
+./walletscan -q -o "$tmp/dense.tsv" "$tmp/dense.bin"
+if [ -s "$tmp/sparse.tsv" ] && cmp -s <(sort "$tmp/sparse.tsv") <(sort "$tmp/dense.tsv"); then
+  echo "ok    sparse file scanned the same as a dense copy ($(wc -l < "$tmp/sparse.tsv") hits)"
+else
+  echo "FAIL  sparse file scanned differently from a dense copy"; failures=$((failures + 1))
+fi
+
 if [ "$failures" -gt 0 ]; then
   echo "$failures checks failed"
   exit 1

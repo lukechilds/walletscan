@@ -979,6 +979,45 @@ static void add_range(uint64_t a, uint64_t b)
     }
 }
 
+/*
+ * A sparse file's holes read as zeros, which hold no hits, so only its data
+ * is scanned, padded by HOLE_PAD on each side so hits near a hole keep the
+ * same context. Returns 0 (scan everything) if the file has no holes, the
+ * filesystem can't say, or a pattern is all zero bytes.
+ */
+#define HOLE_PAD (64u << 10)
+
+static int add_data_ranges(int fd, uint64_t size)
+{
+#ifdef SEEK_DATA
+    for (size_t k = 0; k < nsigs; k++) {
+        size_t z = 0;
+        while (z < sigs[k].len && !sigs[k].pat[z]) z++;
+        if (z == sigs[k].len) return 0;
+    }
+    off_t d = lseek(fd, 0, SEEK_DATA), h;
+    if (d < 0 || (h = lseek(fd, d, SEEK_HOLE)) < 0 || (d == 0 && (uint64_t)h >= size)) return 0;
+    uint64_t a = 0, b = 0;
+    int have = 0;
+    while (d >= 0 && (uint64_t)d < size && (h = lseek(fd, d, SEEK_HOLE)) > d) {
+        uint64_t na = (uint64_t)d > HOLE_PAD ? (uint64_t)d - HOLE_PAD : 0;
+        uint64_t nb = (uint64_t)h + HOLE_PAD < size ? (uint64_t)h + HOLE_PAD : size;
+        if (have && na <= b) {
+            b = nb > b ? nb : b;
+        } else {
+            if (have) add_range(a, b);
+            a = na, b = nb, have = 1;
+        }
+        d = lseek(fd, h, SEEK_DATA);
+    }
+    if (have) add_range(a, b);
+    return 1;
+#else
+    (void)fd; (void)size;
+    return 0;
+#endif
+}
+
 static void show_help(void)
 {
     printf("walletscan " VERSION "\n"
@@ -1088,7 +1127,12 @@ int main(int argc, char **argv)
             fprintf(stderr, "Error: can't tell how big %s is, pass its byte ranges with -r\n", input);
             return 1;
         }
-        add_range(0, size);
+        if (!add_data_ranges(in_fd, size)) add_range(0, size);
+        else if (!quiet && bytes_total < size) {
+            char a[32], b[32];
+            fprintf(stderr, "Sparse file: scanning its %s of data, skipping %s of holes\n", human(bytes_total, a),
+                    human(size - bytes_total, b));
+        }
     }
 
     out = out_path ? fopen(out_path, "w") : stdout;
