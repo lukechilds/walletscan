@@ -17,6 +17,7 @@ import os
 import re
 import sys
 import unicodedata
+import zlib
 
 try:
     from Cryptodome.Cipher import AES          # Debian/Ubuntu python3-pycryptodome
@@ -83,14 +84,18 @@ def _add(p, q):
     return x, (lam * (p[0] - x) - p[1]) % P
 
 
-def pubkey(k):
-    r, q = None, G
+def mul(pt, k):
+    r, q = None, pt
     while k:
         if k & 1:
             r = _add(r, q)
         q = _add(q, q)
         k >>= 1
     return r
+
+
+def pubkey(k):
+    return mul(G, k)
 
 
 def ser(pt, compressed):
@@ -159,6 +164,33 @@ def wif(k, compressed):
 def key_addresses(k):
     pt = pubkey(k)
     return address(ser(pt, False)), address(ser(pt, True))
+
+
+def wif_key(s):
+    """(secret, compressed) from a checksum-valid WIF string, else None."""
+    try:
+        raw = b58dec(s)
+    except ValueError:
+        return None
+    if raw[:1] != b"\x80" or len(raw) not in (37, 38) or sha256d(raw[:-4])[:4] != raw[-4:]:
+        return None
+    if len(raw) == 38 and raw[33] != 1:
+        return None
+    k = int.from_bytes(raw[1:33], "big")
+    return (k, len(raw) == 38) if 0 < k < N else None
+
+
+WIF_RX = re.compile(r"(?<![1-9A-HJ-NP-Za-km-z])[5KL][1-9A-HJ-NP-Za-km-z]{50,51}(?![1-9A-HJ-NP-Za-km-z])")
+
+
+def wif_keys(text):
+    """Checksum-valid WIF keys in text, as (wif, address)."""
+    out = []
+    for w in WIF_RX.findall(text):
+        kc = wif_key(w)
+        if kc:
+            out.append((w, key_addresses(kc[0])[kc[1]]))
+    return out
 
 
 def valid_base58_address(a):
@@ -243,12 +275,15 @@ class Report:
 
 # ---- analyses -------------------------------------------------------------
 
+EXT_KEYS = ("xprv", "yprv", "zprv", "Yprv", "Zprv")
+
+
 def analyse_b58_keys(hits, rep):
-    rep.section("Base58 private keys (WIF / mini key / BIP38 / xprv)")
+    rep.section("Base58 private keys (WIF / mini key / BIP38 / xprv / yprv / zprv)")
     found = collections.OrderedDict()
     for h in hits:
         t = h.type.removesuffix("_u16")
-        if t not in ("wif_uncompressed", "wif_compressed", "casascius_minikey", "bip38", "xprv"):
+        if t not in ("wif_uncompressed", "wif_compressed", "casascius_minikey", "bip38") + EXT_KEYS:
             continue
         found.setdefault((t, h.payload), []).append(h)
     counts = collections.Counter()
@@ -269,8 +304,8 @@ def analyse_b58_keys(hits, rep):
         elif t == "bip38":
             rep.add(f"[bip38] encrypted key at {locs}")
             rep.secret(f"{t}\t{s}\t\t{locs}")
-        elif t == "xprv":
-            rep.add(f"[xprv] extended private key at {locs}")
+        elif t in EXT_KEYS:
+            rep.add(f"[{t}] extended private key at {locs}")
             rep.secret(f"{t}\t{s}\t\t{locs}")
         counts[t] += 1
     if counts.get("casascius_minikey"):
@@ -419,41 +454,68 @@ def electrum2_version(words):
     return None
 
 
+def unescape(s):
+    return re.sub(r"\\x([0-9a-f]{2})", lambda m: chr(int(m.group(1), 16)), s)
+
+
+def word_orders(payload):
+    """The words of a run as written, then sorted by their numbers if it's a numbered list."""
+    text = unescape(payload)
+    words = re.findall(r"[a-z]+", text)
+    yield words
+    numbered = re.findall(r"(\d{1,2})[^a-z0-9]*([a-z]+)", text)
+    if len(numbered) == len(words) and sorted(int(n) for n, _ in numbered) == list(range(1, len(words) + 1)):
+        ordered = [w for _, w in sorted(numbered, key=lambda nw: int(nw[0]))]
+        if ordered != words:
+            yield ordered
+
+
 def analyse_seeds(hits, rep):
     rep.section("Seed phrases (BIP39 / Electrum 2+ / old Electrum)")
     seen, counts = set(), collections.Counter()
     for h in hits:
         if not h.type.startswith("seed_words_"):
             continue
-        words = h.payload.split(" ")
-        for size in (24, 21, 18, 15, 13, 12):
-            for i in range(0, len(words) - size + 1):
-                w = words[i:i + size]
-                key = " ".join(w)
-                if key in seen:
-                    continue
-                kind = None
-                if bip39_valid(w):
-                    kind = "bip39"
-                elif size in (12, 13) and all(x in BIP39_IDX for x in w) and electrum2_version(w):
-                    kind = "electrum2-" + electrum2_version(w)
-                elif (size == 12 and len(words) <= 13 and all(x in OLD_SET for x in w)
-                      and len(set(w)) >= 8):   # e.g. PostScript "pop pop pop ..." is not a seed
-                    kind = "old-electrum-candidate"
-                if kind:
-                    seen.add(key)
-                    counts[kind] += 1
-                    rep.add(f"[{kind}] {size}-word phrase at {where(h)}")
-                    rep.secret(f"seed_{kind}\t{key}\t\t{where(h)}")
-    longruns = sum(1 for h in hits if h.type.startswith("seed_words_") and len(h.payload.split()) > 13)
-    rep.add(f"({longruns} longer word runs were ordinary English text; only checksum-valid "
+        for words in word_orders(h.payload):
+            if len(words) <= 48:      # longer runs are word lists or text, not seeds
+                check_seed_windows(words, h, seen, counts, rep)
+    longruns = sum(1 for h in hits if h.type.startswith("seed_words_") and len(re.findall(r"[a-z]+", h.payload)) > 13)
+    rep.add(f"({longruns} longer word runs were ordinary English text or word lists; only checksum-valid "
             "windows or exact 12-word old-Electrum runs are reported)")
     rep.summary["seeds"] = dict(counts)
+
+
+def check_seed_windows(words, h, seen, counts, rep):
+    covered = set()   # words already part of a longer seed: its sub-windows pass by chance
+    for size in (24, 21, 18, 15, 13, 12):
+        for i in range(0, len(words) - size + 1):
+            w = words[i:i + size]
+            key = " ".join(w)
+            if key in seen or covered & set(range(i, i + size)):
+                continue
+            kind = None
+            if bip39_valid(w):
+                kind = "bip39"
+            elif size in (12, 13) and all(x in BIP39_IDX for x in w) and electrum2_version(w):
+                kind = "electrum2-" + electrum2_version(w)
+            elif (size == 12 and len(words) <= 13 and all(x in OLD_SET for x in w)
+                  and len(set(w)) >= 8):   # e.g. PostScript "pop pop pop ..." is not a seed
+                kind = "old-electrum-candidate"
+            if kind:
+                seen.add(key)
+                covered |= set(range(i, i + size))
+                counts[kind] += 1
+                rep.add(f"[{kind}] {size}-word phrase at {where(h)}")
+                rep.secret(f"seed_{kind}\t{key}\t\t{where(h)}")
 
 
 WALLET_TEXT = {
     "electrum_wallet": rb"""['"]seed_version['"]\s*:\s*\d+""",
     "electrum_mpk": rb"""['"]master_public_key['"]\s*:\s*['"{]""",
+    "electrum_keystore": rb'"keystore"\s*:\s*\{',
+    "electrum_master_privkeys": rb"""['"]master_private_keys['"]\s*:\s*\{""",
+    "electrum_encrypted": rb"""['"]use_encryption['"]\s*:\s*(true|True)""",
+    "electrum_imported": rb'"imported"\s*:\s*\{',
     "electrum_encrypted_file": rb"^QklFMQ[A-Za-z0-9+/]{20}",
     "blockchain_wallet_json": rb'"sharedKey"\s*:\s*"[0-9a-f-]{36}"',
     "blockchain_backup": rb'"payload"\s*:\s*"[A-Za-z0-9+/=]{40}',
@@ -461,12 +523,13 @@ WALLET_TEXT = {
     "multibit_keyfile": rb"# KEEP YOUR PRIVATE KEYS SAFE",
     "bitcoin_dumpwallet": rb"# Wallet dump created by Bitcoin",
 }
-KEY_TYPES = ("der_", "wif_", "bdb_", "seed_words", "casascius", "bip38", "xprv")
-NO_CONTEXT_TYPES = ("wif_", "casascius", "bip38", "xprv", "seed_words")   # payload is the match itself
+KEY_TYPES = ("der_", "wif_", "bdb_", "seed_words", "casascius", "bip38", "base64_blob", "openssl_salted") + EXT_KEYS
+NO_CONTEXT_TYPES = ("wif_", "casascius", "bip38", "seed_words") + EXT_KEYS   # payload is the match itself
 
 
 def analyse_wallet_text(hits, rep, passwords):
     rep.section("Wallet files in text form (Electrum, blockchain.info, MultiBit, dumpwallet)")
+    tried = set()
     found = collections.defaultdict(list)
     for h in hits:
         if h.type.startswith(KEY_TYPES):
@@ -481,18 +544,18 @@ def analyse_wallet_text(hits, rep, passwords):
     for name, entries in found.items():
         uniq = {}
         for h, raw in entries:
-            uniq.setdefault(raw[:600], h)
+            uniq.setdefault(raw[:600], (h, raw))
         rep.add(f"[{name}] {len(entries)} hits, {len(uniq)} distinct")
-        for raw, h in list(uniq.items())[:40]:
+        for h, raw in list(uniq.values())[:40]:
             rep.add(f"    at {where(h)}")
-            rep.secret(f"{name}\t{raw.decode('latin-1')!r}\t\t{where(h)}")
-            try_text_decrypt(name, raw, h, rep, passwords)
+            rep.secret(f"{name}\t{raw[:600].decode('latin-1')!r}\t\t{where(h)}")
+            try_text_decrypt(name, raw, h, rep, passwords, tried)
     rep.summary["wallet_text"] = {k: len(v) for k, v in found.items()}
     if not found:
         rep.add("none")
 
 
-def try_text_decrypt(name, raw, h, rep, passwords):
+def try_text_decrypt(name, raw, h, rep, passwords, tried):
     text = raw.decode("latin-1")
     if name == "blockchain_priv":
         for m in re.finditer(r'"priv"\s*:\s*"([1-9A-HJ-NP-Za-km-z]{40,44})"', text):
@@ -501,38 +564,251 @@ def try_text_decrypt(name, raw, h, rep, passwords):
                 ua, ca = key_addresses(k)
                 rep.add(f"    blockchain.info key -> {ua} / {ca}")
                 rep.secret(f"blockchain_priv\t{wif(k, False)}\t{ua}\t{where(h)}")
-    if name == "blockchain_backup":
-        for m in re.finditer(r'"payload"\s*:\s*"([A-Za-z0-9+/=]+)"', text):
-            data = base64.b64decode(m.group(1) + "==")
-            it = re.search(r'"pbkdf2_iterations"\s*:\s*(\d+)', text)
-            iterations = [int(it.group(1))] if it else [5000, 10]
-            for pw in passwords:
-                for n in iterations:
-                    key = hashlib.pbkdf2_hmac("sha1", pw.encode(), data[:16], n, 32)
-                    plain = AES.new(key, AES.MODE_CBC, data[:16]).decrypt(data[16:len(data) // 16 * 16])
-                    if b'"guid"' in plain or b'"keys"' in plain:
-                        rep.add(f"    -> DECRYPTED with {pw!r}")
-                        rep.secret(f"blockchain_backup_decrypted\t{plain.decode('latin-1')!r}\tpassword={pw!r}\t{where(h)}")
-                        for k in re.findall(rb'"priv"\s*:\s*"([1-9A-HJ-NP-Za-km-z]{32,44})"', plain):
-                            k = int.from_bytes(b58dec(k.decode()), "big")
-                            if 0 < k < N:
-                                rep.add(f"    [blockchain.info key] address {' / '.join(key_addresses(k))}")
-                        return
-    if name in ("electrum_wallet", "electrum_mpk"):
-        m = re.search(r"""['"]seed['"]\s*:\s*['"]([A-Za-z0-9+/=]{24,})['"]""", text)
-        if m and len(m.group(1)) > 32:
-            data = base64.b64decode(m.group(1) + "==")
-            for pw in passwords:
-                key = sha256d(pw.encode())
+    if name == "blockchain_wallet_json":
+        # an unencrypted wallet file whose keys have a second password
+        start, end = text.rfind("{", 0, text.find('"sharedKey"')), text.rfind("}")
+        try:
+            wallet = json.loads(text[start:end + 1])
+        except ValueError:
+            wallet = {}
+        if isinstance(wallet, dict) and wallet.get("double_encryption"):
+            blockchain_keys(wallet, h, rep, passwords)
+    if name.startswith("electrum_"):
+        electrum_decrypt_fields(raw, h, rep, passwords, tried)
+
+
+# ---- encrypted wallets ----------------------------------------------------
+
+def pkcs7_strip(b):
+    pad = b[-1] if b else 0
+    return b[:-pad] if 0 < pad <= 16 and b[-pad:] == bytes([pad]) * pad else None
+
+
+def printable(b):
+    return bool(b) and all(32 <= c < 127 or c in (9, 10, 13) for c in b)
+
+
+def electrum_decrypt_fields(raw, h, rep, passwords, tried):
+    """Electrum 1.x-4.x encrypt seeds, xprvs and imported keys one field at a
+    time: base64(iv + AES-256-CBC(sha256d(password), text))."""
+    for m in re.finditer(rb"""['"]([A-Za-z0-9+/]{43,}={0,2})['"]""", raw):
+        try:
+            data = base64.b64decode(m.group(1), validate=True)
+        except ValueError:
+            continue
+        if len(data) < 32 or len(data) % 16 or data in tried:
+            continue
+        tried.add(data)
+        for pw in passwords:
+            plain = pkcs7_strip(AES.new(sha256d(pw.encode()), AES.MODE_CBC, data[:16]).decrypt(data[16:]))
+            if plain and printable(plain):
+                report_electrum_plain(plain.decode(), pw, h, rep)
+                break
+
+
+def report_electrum_plain(text, pw, h, rep):
+    if text[:4] in EXT_KEYS:
+        rep.add(f"    -> Electrum {text[:4]} DECRYPTED with {pw!r}")
+        rep.secret(f"electrum_xprv_decrypted\t{text}\tpassword={pw!r}\t{where(h)}")
+    elif wif_keys(text.split(":")[-1]):
+        for w, addr in wif_keys(text.split(":")[-1]):
+            rep.add(f"    -> Electrum key DECRYPTED with {pw!r}, address {addr}")
+            rep.secret(f"electrum_key_decrypted\t{w}\t{addr}\t{where(h)}")
+    else:
+        rep.add(f"    -> Electrum seed DECRYPTED with {pw!r}")
+        rep.secret(f"electrum_seed_decrypted\t{text}\tpassword={pw!r}\t{where(h)}")
+
+
+def electrum_wallet_json(text, pw, h, rep, passwords):
+    """Secrets in a decrypted (or never encrypted) Electrum 2+ wallet file."""
+    rep.secret(f"electrum_wallet_decrypted\t{text[:20000]!r}\tpassword={pw!r}\t{where(h)}")
+    for m in re.finditer(r'"(seed|xprv|lightning_xprv)"\s*:\s*"([^"]+)"', text):
+        if m.group(2)[:4] in EXT_KEYS or re.fullmatch(r"[a-z]+( [a-z]+){11,}|[0-9a-f]{32}", m.group(2)):
+            report_electrum_plain(m.group(2), pw, h, rep)
+    electrum_decrypt_fields(text.encode("latin-1"), h, rep, passwords, set())
+
+
+def electrum_bie1(data, pw):
+    """Electrum 2.8+ encrypted wallet file: ECIES ("BIE1") with a key made from
+    the password, holding the zlib-compressed JSON wallet."""
+    k = int.from_bytes(hashlib.pbkdf2_hmac("sha512", pw.encode(), b"", 1024, 64), "big") % N
+    eph = parse_pub(data[4:37])
+    if eph is None or not k:
+        return None
+    key = hashlib.sha512(ser(mul(eph, k), True)).digest()
+    whole = hmac.compare_digest(hmac.new(key[32:], data[:-32], hashlib.sha256).digest(), data[-32:])
+    ct = data[37:-32] if whole else data[37:]      # a cut-off copy has no MAC to check
+    plain = AES.new(key[16:32], AES.MODE_CBC, key[:16]).decrypt(ct[:len(ct) // 16 * 16])
+    try:
+        return zlib.decompressobj().decompress(plain).decode("latin-1")
+    except zlib.error:
+        return None
+
+
+BLOCKCHAIN_JSON = re.compile(rb'"(guid|sharedKey|double_enc|dpasswordh|metadataHD|options|address_bo|tx_notes|'
+                             rb'tx_names|keys|hd_wallets|paidTo|tag_names)')
+
+
+def blockchain_decrypt(data, pw, iterations):
+    """A blockchain.info wallet payload (iv + ciphertext) decrypted, or None.
+    v2+ use PBKDF2-SHA1 + AES-CBC with the stated iterations; v0 (2011-2014)
+    used 10 or 1 iterations, or 1 iteration with AES-OFB."""
+    iv, ct = data[:16], data[16:]
+    looks_right = lambda p: p[:1] == b"{" and printable(p[:16])
+    for n in iterations:
+        key = hashlib.pbkdf2_hmac("sha1", pw.encode(), iv, n, 32)
+        if len(ct) >= 16 and looks_right(AES.new(key, AES.MODE_CBC, iv).decrypt(ct[:16])):
+            plain = AES.new(key, AES.MODE_CBC, iv).decrypt(ct[:len(ct) // 16 * 16])
+            pad = plain[-1]
+            return plain[:-pad] if 0 < pad <= 16 else plain
+        if n == 1:
+            plain = AES.new(key, AES.MODE_OFB, iv).decrypt(ct)
+            if looks_right(plain):
+                body = plain.rstrip(b"\0")
+                return body[:-1] if body.endswith(b"\x80") else plain
+    return None
+
+
+def blockchain_keys(wallet, h, rep, passwords):
+    """Private keys (and HD xprvs / seeds) from a decrypted blockchain.info
+    wallet, decrypting them with a second password if it has one."""
+    shared = wallet.get("sharedKey", "")
+    second = None
+    if wallet.get("double_encryption"):
+        n = (wallet.get("options") or {}).get("pbkdf2_iterations")
+        tries = [(pw, it, mode) for pw in passwords for it in dict.fromkeys([n or 10, 10, 1])
+                 for mode in (AES.MODE_CBC, AES.MODE_OFB)]
+        for k in wallet.get("keys", [])[:1]:
+            for pw, it, mode in tries:
+                if blockchain_second(k.get("priv", ""), shared, pw, it, mode, k.get("addr")):
+                    second = (pw, it, mode)
+                    rep.add(f"    -> second password is {pw!r}")
+                    break
+        if not second:
+            rep.add(f"    -> has a second password, none of the {len(passwords)} passwords worked")
+            return
+    for k in wallet.get("keys", []):
+        priv = k.get("priv") or ""
+        if second:
+            priv = blockchain_second(priv, shared, *second, k.get("addr"))
+        try:
+            n = int.from_bytes(b58dec(priv), "big") if priv else 0
+        except ValueError:
+            n = 0
+        if 0 < n < N:
+            ua, ca = key_addresses(n)
+            addr = k.get("addr") if k.get("addr") in (ua, ca) else ua
+            rep.add(f"    [blockchain.info key] address {addr}")
+            rep.secret(f"blockchain_priv\t{wif(n, addr == ca)}\t{addr}\t{where(h)}")
+    for hd in wallet.get("hd_wallets") or []:
+        found = [("seed_hex", hd.get("seed_hex"))]
+        for acct in hd.get("accounts") or []:
+            found += [("xpriv", acct.get("xpriv"))] + [("xpriv", d.get("xpriv")) for d in acct.get("derivations") or []]
+        for what, v in found:
+            if v and second:
+                v = blockchain_second(v, shared, *second, None)
+            if v:
+                v = v.decode() if isinstance(v, bytes) else v
+                rep.add(f"    [blockchain.info HD {what}]")
+                rep.secret(f"blockchain_hd_{what}\t{v}\t\t{where(h)}")
+
+
+def blockchain_second(enc, shared, pw, iterations, mode, addr):
+    """A field encrypted with the second password, or None. With addr given,
+    it must be a key for that address."""
+    try:
+        data = base64.b64decode(enc, validate=True)
+    except ValueError:
+        return None
+    iv, ct = data[:16], data[16:]
+    if len(ct) < 16 or (mode == AES.MODE_CBC and len(ct) % 16):
+        return None
+    key = hashlib.pbkdf2_hmac("sha1", (shared + pw).encode(), iv, iterations, 32)
+    clear = AES.new(key, mode, iv).decrypt(ct)
+    clear = clear[:-clear[-1]] if 0 < clear[-1] <= 16 else clear
+    if not printable(clear):
+        return None
+    if addr is None:
+        return clear
+    try:
+        n = int.from_bytes(b58dec(clear.decode()), "big")
+    except ValueError:
+        return None
+    return clear.decode() if 0 < n < N and addr in key_addresses(n) else None
+
+
+def openssl_decrypt(data, pw):
+    """OpenSSL "enc -a" / CryptoJS: "Salted__" + salt, AES-256-CBC with an MD5
+    EVP_BytesToKey key. MultiBit's .key backups are made this way."""
+    salt, ct = data[8:16], data[16:]
+    d = prev = b""
+    while len(d) < 48:
+        prev = hashlib.md5(prev + pw.encode("latin-1", "ignore") + salt).digest()
+        d += prev
+    plain = AES.new(d[:32], AES.MODE_CBC, d[32:48]).decrypt(ct[:len(ct) // 16 * 16])
+    body = pkcs7_strip(plain) or plain
+    return body if len(body) >= 16 and printable(body[:64]) else None
+
+
+def analyse_encrypted(hits, rep, passwords):
+    rep.section("Encrypted backups (blockchain.info, Electrum 2.8+ files, MultiBit / OpenSSL)")
+    blobs = collections.OrderedDict()
+    for h in hits:
+        if h.type not in ("base64_blob", "openssl_salted"):
+            continue
+        pos, raw = ctx(h)
+        m = re.match(rb"[A-Za-z0-9+/=\\\r\n]+", raw[pos:])
+        b64 = re.sub(rb"[\\\r\n]", b"", m.group(0)) if m else b""
+        b64 = b64[:len(b64) // 4 * 4]
+        try:
+            data = base64.b64decode(b64)
+        except ValueError:
+            continue
+        if len(data) >= 32:
+            blobs.setdefault(data, (h, raw[:pos]))
+    counts = collections.Counter()
+    for data, (h, before) in blobs.items():
+        for pw in passwords:
+            if data.startswith(b"Salted__"):
+                plain = openssl_decrypt(data, pw)
+                if plain:
+                    counts["openssl"] += 1
+                    text = plain.decode("latin-1")
+                    rep.add(f"[openssl/MultiBit backup] at {where(h)}")
+                    rep.add(f"    -> DECRYPTED with {pw!r}")
+                    rep.secret(f"openssl_decrypted\t{text!r}\tpassword={pw!r}\t{where(h)}")
+                    for w, addr in wif_keys(text):
+                        rep.add(f"    [backup key] address {addr}")
+                        rep.secret(f"openssl_key\t{w}\t{addr}\t{where(h)}")
+                    break
+                continue
+            if data.startswith(b"BIE1"):
+                text = electrum_bie1(data, pw)
+                if text:
+                    counts["electrum"] += 1
+                    rep.add(f"[Electrum 2.8+ encrypted wallet] at {where(h)}")
+                    rep.add(f"    -> DECRYPTED with {pw!r}")
+                    electrum_wallet_json(text, pw, h, rep, passwords)
+                    break
+                continue
+            m = re.search(rb'"pbkdf2_iterations"\s*:\s*(\d+)', before)
+            iterations = [int(m.group(1))] if m else ([5000] if b'"payload"' in before[-24:] else []) + [10, 1]
+            plain = blockchain_decrypt(data, pw, iterations)
+            if plain:
+                counts["blockchain"] += 1
+                rep.add(f"[blockchain.info wallet backup] at {where(h)}")
+                rep.add(f"    -> DECRYPTED with {pw!r}")
+                rep.secret(f"blockchain_backup_decrypted\t{plain.decode('latin-1')!r}\tpassword={pw!r}\t{where(h)}")
                 try:
-                    plain = AES.new(key, AES.MODE_CBC, data[:16]).decrypt(data[16:len(data) // 16 * 16])
+                    wallet = json.loads(plain.decode("latin-1"))
                 except ValueError:
-                    break
-                pad = plain[-1] if plain else 0
-                if 0 < pad <= 16 and plain[-pad:] == bytes([pad]) * pad and re.fullmatch(rb"[0-9a-f ]+|[a-z ]+", plain[:-pad]):
-                    rep.add(f"    -> Electrum seed DECRYPTED with {pw!r}")
-                    rep.secret(f"electrum_seed_decrypted\t{plain[:-pad].decode()}\tpassword={pw!r}\t{where(h)}")
-                    break
+                    wallet = {}
+                blockchain_keys(wallet, h, rep, passwords)
+                break
+    rep.add(f"{len(blobs)} distinct encrypted-looking blobs tried against {len(passwords)} passwords"
+            + (", none opened" if not counts else ""))
+    rep.summary["encrypted_blobs"] = len(blobs)
+    rep.summary["encrypted_opened"] = dict(counts)
 
 
 def analyse_mentions(hits, rep):
@@ -564,7 +840,7 @@ BECH32_ADDRESS_RX = re.compile(r"(?<![0-9a-zA-Z])(?:bc|BC)1[02-9ac-hj-np-zAC-HJ-
 GUID_RX = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 BUILTIN_TYPES = ("der_", "bdb_", "bitcoin_dumpwallet", "wallet_dat_name", "electrum_", "blockchain_",
                  "json_", "multibit_", "armory_", "bitcoin_conf_rpc", "privkey_word", "mnemonic_word",
-                 "seed_key_", "wif_", "casascius", "bip38", "xprv", "seed_words")
+                 "seed_key_", "wif_", "casascius", "bip38", "seed_words", "base64_blob", "openssl_salted") + EXT_KEYS
 
 
 def analyse_footprint(hits, rep):
@@ -641,6 +917,7 @@ def main():
     analyse_bdb(hits, rep, passwords)
     analyse_seeds(hits, rep)
     analyse_wallet_text(hits, rep, passwords)
+    analyse_encrypted(hits, rep, passwords)
     analyse_mentions(hits, rep)
     analyse_footprint(hits, rep)
 
@@ -657,7 +934,8 @@ def main():
 
     # a wallet.dat has hundreds of key records, so types seen more than 5 times are counted
     shown = [l for l in rep.lines if (l.startswith("[") and not l.startswith("[casascius"))
-             or l.lstrip().startswith(("-> DECRYPTED", "-> Electrum seed DECRYPTED", "[ckey decrypted]", "[blockchain.info key]"))]
+             or (l.lstrip().startswith("-> ") and "DECRYPTED" in l)
+             or l.lstrip().startswith(("-> second password", "[ckey decrypted]", "[blockchain.info", "[backup key]"))]
     tag = lambda l: l.lstrip().split("]")[0] + "]" if l.lstrip().startswith("[") else l
     counts = collections.Counter(map(tag, shown))
     found, counted = [], set()

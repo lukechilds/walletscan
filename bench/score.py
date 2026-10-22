@@ -36,9 +36,10 @@ ROWS = [
     ("xprv.txt", "BIP32 extended private key (xprv)"),
 ]
 CORE = {"bitcoin-0.3-wallet.dat": "core_uncompressed", "bitcoin-0.6-wallet.dat": "core_compressed"}
-SECRET_TYPES = ("wif_", "bip38", "xprv", "der_privkey", "ckey_decrypted", "seed_", "electrum_seed_decrypted",
-                "blockchain_backup_decrypted", "blockchain_priv")
-NOT_LOCATING = ("privkey_word", "mnemonic_word", "casascius")
+SECRET_TYPES = ("wif_", "bip38", "xprv", "yprv", "zprv", "Yprv", "Zprv", "der_privkey", "ckey_decrypted", "seed_",
+                "electrum_seed_decrypted", "electrum_xprv_decrypted", "electrum_key_decrypted",
+                "blockchain_backup_decrypted", "blockchain_priv", "blockchain_hd_", "openssl_key")
+NOT_LOCATING = ("privkey_word", "mnemonic_word", "casascius", "base64_blob")   # base64 alone isn't a wallet
 B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
 

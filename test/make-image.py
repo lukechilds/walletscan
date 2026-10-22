@@ -7,6 +7,7 @@ it, using well known test keys (private key 1) that hold nothing.
 """
 import base64
 import hashlib
+import hmac
 import importlib.machinery
 import importlib.util
 import json
@@ -15,6 +16,7 @@ import random
 import struct
 import sys
 import zipfile
+import zlib
 
 sys.dont_write_bytecode = True   # don't leave __pycache__ next to walletscan-analyze
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -30,6 +32,9 @@ SIZE = 48 << 20
 K = 1
 PUB_U = wa.ser(wa.pubkey(K), False)
 PUB_C = wa.ser(wa.pubkey(K), True)
+XPRV = ("xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi")
+SEED2 = "legal winner thank year wave sausage worth useful legal winner thank yellow"
+SEED3 = "letter advice cage absurd amount doctor acoustic avoid letter advice cage above"
 
 
 def der_compressed(k):
@@ -51,6 +56,54 @@ def blockchain_backup(password):
     key = hashlib.pbkdf2_hmac("sha1", password.encode(), iv, 5000, 32)
     payload = base64.b64encode(iv + AES.new(key, AES.MODE_CBC, iv).encrypt(plain)).decode()
     return json.dumps({"pbkdf2_iterations": 5000, "version": 2, "payload": payload}).encode()
+
+
+def blockchain_v0_backup(password):
+    """A 2011-2014 blockchain.info backup: bare base64, 10 PBKDF2 iterations."""
+    wallet = {"guid": "00000000-1111-2222-3333-555555555555", "sharedKey": "55555555-6666-7777-8888-999999999999",
+              "keys": [{"addr": wa.address(PUB_C), "priv": wa.b58enc(K.to_bytes(32, "big"))}]}
+    plain = json.dumps(wallet).encode()
+    plain += bytes([16 - len(plain) % 16]) * (16 - len(plain) % 16)
+    iv = bytes(range(16, 32))
+    key = hashlib.pbkdf2_hmac("sha1", password.encode(), iv, 10, 32)
+    return base64.b64encode(iv + AES.new(key, AES.MODE_CBC, iv).encrypt(plain)) + b"\n"
+
+
+def openssl_backup(text, password):
+    """openssl enc -aes-256-cbc -a, as MultiBit wrote its .key backups."""
+    salt = bytes(range(8))
+    d = prev = b""
+    while len(d) < 48:
+        prev = hashlib.md5(prev + password.encode() + salt).digest()
+        d += prev
+    text += bytes([16 - len(text) % 16]) * (16 - len(text) % 16)
+    b64 = base64.b64encode(b"Salted__" + salt + AES.new(d[:32], AES.MODE_CBC, d[32:48]).encrypt(text))
+    return b"\n".join(b64[i:i + 76] for i in range(0, len(b64), 76)) + b"\n"
+
+
+def zprv():
+    """BIP32 test vector 1's master key with the zprv (BIP84) version bytes."""
+    raw = wa.b58dec(XPRV)[:-4]
+    raw = bytes.fromhex("04b2430c") + raw[4:]
+    return wa.b58enc(raw + wa.sha256d(raw)[:4])
+
+
+def electrum_encode(text, password):
+    """Electrum's pw_encode for one field."""
+    iv = bytes(range(32, 48))
+    data = text.encode() + bytes([16 - len(text) % 16]) * (16 - len(text) % 16)
+    return base64.b64encode(iv + AES.new(wa.sha256d(password.encode()), AES.MODE_CBC, iv).encrypt(data)).decode()
+
+
+def electrum28_file(wallet, password):
+    """An Electrum 2.8+ encrypted wallet file (ECIES, "BIE1")."""
+    k = int.from_bytes(hashlib.pbkdf2_hmac("sha512", password.encode(), b"", 1024, 64), "big") % wa.N
+    e = 12345
+    key = hashlib.sha512(wa.ser(wa.mul(wa.pubkey(k), e), True)).digest()
+    plain = zlib.compress(json.dumps(wallet, indent=4).encode())
+    plain += bytes([16 - len(plain) % 16]) * (16 - len(plain) % 16)
+    data = b"BIE1" + wa.ser(wa.pubkey(e), True) + AES.new(key[16:32], AES.MODE_CBC, key[:16]).encrypt(plain)
+    return base64.b64encode(data + hmac.new(key[32:], data, hashlib.sha256).digest())
 
 
 def xpress_block(page):
@@ -80,6 +133,18 @@ def main():
     plant(6 << 20, blockchain_backup("hunter2"))
     plant(7 << 20, b'<a href="https://blockchain.info/address/' + wa.address(PUB_U).encode() + b'">'
                    b' pay to bitcoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4 ')
+    plant(8 << 20, blockchain_v0_backup("hunter3"))
+    plant(9 << 20, openssl_backup(b"# KEEP YOUR PRIVATE KEYS SAFE!\n" + wa.wif(K, True).encode()
+                                  + b" 2013-01-01T00:00:00Z\n", "hunter4"))
+    # A seed written as a numbered list in two columns.
+    w = SEED2.split()
+    plant(10 << 20, "".join(f"{i + 1}. {w[i]}    {i + 7}. {w[i + 6]}\n" for i in range(6)).encode())
+    plant(11 << 20, b"zprv: " + zprv().encode() + b"\n")
+    plant(12 << 20, json.dumps({"keystore": {"type": "bip32", "xprv": electrum_encode(XPRV, "hunter5"),
+                                             "seed": electrum_encode(SEED3, "hunter5")},
+                                "seed_version": 13, "use_encryption": True}, indent=4).encode())
+    plant(13 << 20, electrum28_file({"keystore": {"seed": SEED3, "type": "bip32", "xprv": XPRV},
+                                     "seed_version": 18, "wallet_type": "standard"}, "hunter6"))
     page = b'{"sharedKey":"55555555-6666-7777-8888-999999999999"}'.ljust(4096, b" ")
     plant(40 << 20, xpress_block(page))
 

@@ -8,8 +8,11 @@
  *   - binary/text signatures (Bitcoin Core wallet.dat records and DER private
  *     keys, Electrum, blockchain.info, MultiBit, Armory, ...) with context;
  *   - base58 runs that pass checksum validation: WIF private keys, Casascius
- *     mini keys, BIP38 keys and xprv keys, in ASCII and UTF-16LE;
- *   - runs of seed words (BIP39 / old Electrum, plus any -w lists);
+ *     mini keys, BIP38 keys and xprv/yprv/zprv keys, in ASCII and UTF-16LE;
+ *   - long base64 runs: encrypted backups with no markers around them
+ *     (blockchain.info v0 backups, Electrum 2.8+ wallet files);
+ *   - runs of seed words (BIP39 / old Electrum, plus any -w lists), one per
+ *     line or numbered too;
  *   - user patterns from -p files.
  */
 #define _GNU_SOURCE
@@ -42,6 +45,7 @@
 typedef struct {
     uint64_t lo, hi;           /* readable bytes (within one range) */
     uint64_t own_lo, own_hi;   /* hits are reported only if they start here */
+    uint64_t end;              /* end of the range this work item is in */
 } work_t;
 
 static int in_fd;
@@ -193,9 +197,10 @@ static const signature_t builtin_sigs[] = {
     /* Electrum 1.x (Python dict literal) and 2.x+ (JSON). */
     S("electrum_seed_version",     "seed_version",       256, 768, TEXT),
     S("electrum_master_pubkey",    "master_public_key",  256, 512, TEXT),
-    S("electrum_master_privkeys",  "master_private_keys", 256, 512, TEXT),
-    S("electrum_use_encryption",   "use_encryption",     256, 512, TEXT),
-    S("electrum_keystore",         "\"keystore\"",       256, 768, TEXT),
+    S("electrum_master_privkeys",  "master_private_keys", 256, 1024, TEXT),
+    S("electrum_use_encryption",   "use_encryption",     1024, 512, TEXT),
+    S("electrum_imported",         "\"imported\"",       64, 2048, TEXT),
+    S("electrum_keystore",         "\"keystore\"",       256, 1536, TEXT),
     S("electrum_encrypted_file",   "QklFMQ",             64, 256, TEXT),   /* base64("BIE1") */
     S("electrum_name",             "electrum",           96, 160, TEXT),
     S("electrum_name",             "Electrum",           96, 160, TEXT),
@@ -212,6 +217,7 @@ static const signature_t builtin_sigs[] = {
     /* Other wallets. */
     S("multibit_wallet",  "org.bitcoin.production",       64, 256, HEX),
     S("multibit_keyfile", "# KEEP YOUR PRIVATE KEYS SAFE", 0, 1024, TEXT),
+    S("openssl_salted",   "U2FsdGVkX1",                   0, 4096, TEXT),   /* base64("Salted__"): MultiBit .key backups */
     S("armory_wallet",    "\xba" "WALLET\x00",            0, 256, HEX),
     S("bitcoin_conf_rpc", "rpcpassword",                  128, 128, TEXT),
     S("privkey_word",     "privkey",                      128, 256, TEXT),
@@ -354,8 +360,10 @@ static const char *b58_classify(const char *s, int n)
         if (h[0] == 0) return "casascius_minikey";
     } else if (n == 58 && s[0] == '6' && s[1] == 'P') {
         if (b58dec(s, n, d, 43) && d[0] == 0x01 && (d[1] == 0x42 || d[1] == 0x43) && check4(d, 43)) return "bip38";
-    } else if (n == 111 && !memcmp(s, "xprv", 4)) {
-        if (b58dec(s, n, d, 82) && check4(d, 82)) return "xprv";
+    } else if (n == 111) {
+        static const char *const ext[] = { "xprv", "yprv", "zprv", "Yprv", "Zprv" };
+        for (int i = 0; i < 5; i++)
+            if (!memcmp(s, ext[i], 4)) return b58dec(s, n, d, 82) && check4(d, 82) ? ext[i] : NULL;
     }
     return NULL;
 }
@@ -402,6 +410,96 @@ static void scan_b58(const uint8_t *buf, size_t len, uint64_t base, uint64_t own
                 n = 0;
             }
         }
+    }
+}
+
+/* ---- base64 ------------------------------------------------------------ */
+
+#define B64_MIN    200          /* a one-key blockchain.info wallet is ~300 chars */
+#define B64_MAX    (12u << 10)  /* longer runs are reported cut to this */
+#define B64_BEFORE 128          /* context kept before the run, e.g. "payload": */
+#define BIE1_MAX   (4u << 20)   /* Electrum 2.8+ wallet files are read whole, up to this */
+
+static uint8_t b64ok[256];
+
+static void b64_init(void)
+{
+    for (int c = 0; c < 256; c++)
+        b64ok[c] = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/';
+}
+
+/*
+ * Unbroken base64 runs of at least B64_MIN chars with the character mix of
+ * random bytes: some '+' or '/' (hex, words and base58/62 tokens have none)
+ * and a fair share of digits, capitals and small letters (identifiers glued
+ * together in binaries don't). Line-wrapped base64 (PEM, MIME) never gets
+ * this long, and data: URIs are skipped. JSON's escaped "\/" is kept as part
+ * of the run.
+ *
+ * Any run that long covers one of every B64_MIN'th byte, so only those are
+ * looked at and runs are grown out from there.
+ */
+/* Read on from off (up to end) while the base64 run continues. */
+static size_t read_run_tail(uint64_t off, uint64_t end, uint8_t *dst, size_t cap)
+{
+    size_t n = 0;
+    while (n < cap && off + n < end) {
+        size_t want = cap - n < 65536 ? cap - n : 65536;
+        if (want > end - off - n) want = end - off - n;
+        ssize_t r = pread(in_fd, dst + n, want, (off_t)(off + n));
+        if (r <= 0) break;
+        for (ssize_t k = 0; k < r; k++)
+            if (!b64ok[dst[n + k]] && dst[n + k] != '=' && dst[n + k] != '\\') return n + k;
+        n += r;
+    }
+    return n;
+}
+
+static void scan_b64(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi, uint64_t end)
+{
+    int last = base + len >= end;
+    for (size_t p = B64_MIN - 1; p < len; ) {
+        if (!b64ok[buf[p]]) { p += B64_MIN; continue; }
+        size_t s = p, i;
+        while (s > 0 && (b64ok[buf[s - 1]] || (buf[s - 1] == '\\' && buf[s] == '/'))) s--;
+        i = s;
+        size_t special = 0, digit = 0, upper = 0, lower = 0;
+        for (; i < len; i++) {
+            uint8_t c = buf[i];
+            if (!b64ok[c] && !(c == '\\' && i + 1 < len && buf[i + 1] == '/')) break;
+            if (c == '\\') c = buf[++i];
+            special += c == '+' || c == '/';
+            digit += c >= '0' && c <= '9';
+            upper += c >= 'A' && c <= 'Z';
+            lower += c >= 'a' && c <= 'z';
+        }
+        size_t e = i;
+        while (e < len && e - i < 2 && buf[e] == '=') e++;
+        p = i + B64_MIN;
+        uint64_t off = base + s;
+        size_t n = special + digit + upper + lower;   /* random: 3%, 16%, 41%, 41% */
+        if (n < B64_MIN || !special || digit * 12 < n || upper * 4 < n || lower * 4 < n) continue;
+        if (off < own_lo || off >= own_hi) continue;
+        if (i == len && !last && e - s < B64_MAX) continue;   /* cut by the look-ahead: can't tell */
+        if (s >= 7 && !memcmp(buf + s - 7, "base64,", 7)) continue;
+        size_t a = s > B64_BEFORE ? s - B64_BEFORE : 0;
+        int bie1 = !memcmp(buf + s, "QklFMQ", 6);   /* base64("BIE1"): keep it all */
+        size_t b = e - s > B64_MAX && !bie1 ? s + B64_MAX : e;
+        char *d;
+        if (bie1 && i == len && !last) {
+            uint8_t *whole = malloc(len - a + BIE1_MAX);
+            memcpy(whole, buf + a, len - a);
+            size_t more = read_run_tail(base + len, end, whole + len - a, BIE1_MAX);
+            d = textdump(whole, 0, len - a + more);
+            free(whole);
+        } else {
+            d = textdump(buf, a, b);
+        }
+        char *pl = malloc(strlen(d) + 32);
+        sprintf(pl, "%zu\t%s", s - a, d);
+        emit(off, "base64_blob", pl);
+        free(pl);
+        free(d);
     }
 }
 
@@ -468,10 +566,35 @@ static void load_words(const char *path)
     free(text);
 }
 
-/* Runs of >= min_seed_words list words separated by single spaces. */
+/*
+ * What may sit between two seed words: spaces, line breaks, commas and list
+ * numbering ("1. palm\n2. crash", "1) palm  2) crash"), but no letters. It
+ * must include a space or line break, so "border-left-color" isn't a run.
+ */
+#define SEP_MAX 12
+
+static int sep_char(uint8_t c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' || c == '.' || c == ')' ||
+           c == ':' || c == '-' || c == '#' || (c >= '0' && c <= '9');
+}
+
+/* Length of the separator at buf[i] if a word follows it, else 0. */
+static size_t sep_len(const uint8_t *buf, size_t i, size_t len)
+{
+    size_t j = i, lines = 0, space = 0;
+    for (; j < len && j - i < SEP_MAX && sep_char(buf[j]); j++) {
+        lines += buf[j] == '\n';
+        space |= buf[j] == ' ' || buf[j] == '\t' || buf[j] == '\n';
+    }
+    if (!space || j >= len || lines > 2 || buf[j] < 'a' || buf[j] > 'z') return 0;
+    return j - i;
+}
+
+/* Runs of >= min_seed_words list words, with separators as above. */
 static void scan_seeds(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
 {
-    size_t wstart = 0, run_start = 0, run_end = 0;
+    size_t wstart = 0, run_start = 0, run_end = 0, sep;
     int wlen = 0, count = 0;
     for (size_t i = 0; i <= len; i++) {
         uint8_t c = i < len ? buf[i] : 0;
@@ -493,14 +616,26 @@ static void scan_seeds(const uint8_t *buf, size_t len, uint64_t base, uint64_t o
                 goto flush;
             }
             wlen = 0;
-            if (c == ' ' && i + 1 < len && buf[i + 1] >= 'a' && buf[i + 1] <= 'z') continue;
+            if ((sep = sep_len(buf, i, len))) {
+                i += sep - 1;
+                continue;
+            }
         }
     flush:
         wlen = 0;
         if (count >= min_seed_words) {
-            uint64_t off = base + run_start;
-            if (off >= own_lo && off < own_hi && run_end - run_start < 4096) {
-                char *d = textdump(buf, run_start, run_end);
+            /* include the first word's number ("1. ") so a list can be put in order */
+            size_t a = run_start;
+            while (a > 0 && run_start - a < 6 && sep_char(buf[a - 1]) && buf[a - 1] != '\n') a--;
+            while (a < run_start && (buf[a] < '0' || buf[a] > '9')) a++;
+            size_t one = a + (buf[a] == '0');   /* "1" or "01", on its own */
+            uint8_t prev = a ? buf[a - 1] | 32 : ' ';   /* not part of a longer number or word */
+            int alone = !((prev >= '0' && prev <= '9') || (prev >= 'a' && prev <= 'z'));
+            if (a == run_start || !alone || buf[one] != '1' || (buf[one + 1] >= '0' && buf[one + 1] <= '9'))
+                a = run_start;
+            uint64_t off = base + a;
+            if (off >= own_lo && off < own_hi && run_end - a < 4096) {
+                char *d = textdump(buf, a, run_end);
                 char name[32];
                 snprintf(name, sizeof(name), "seed_words_%d", count);
                 emit(off, name, d);
@@ -535,6 +670,7 @@ static void *worker(void *arg)
         scan_sigs(buf, got, it->lo, it->own_lo, it->own_hi);
         if (!patterns_only) {
             scan_b58(buf, got, it->lo, it->own_lo, it->own_hi);
+            scan_b64(buf, got, it->lo, it->own_lo, it->own_hi, it->end);
             scan_seeds(buf, got, it->lo, it->own_lo, it->own_hi);
         }
         atomic_fetch_add(&bytes_done, it->own_hi - it->own_lo);
@@ -576,6 +712,7 @@ static void add_range(uint64_t a, uint64_t b)
             .lo = s - a >= PRE ? s - PRE : a,
             .hi = e + OVERLAP < b ? e + OVERLAP : b,
             .own_lo = s, .own_hi = e,
+            .end = b,
         };
     }
 }
@@ -660,6 +797,7 @@ int main(int argc, char **argv)
     }
 
     b58_init();
+    b64_init();
     add_words(wordlist_bip39_english, "built-in BIP39 list");
     add_words(wordlist_electrum_old, "built-in old Electrum list");
     for (int i = 0; i < nword_files; i++) load_words(word_files[i]);

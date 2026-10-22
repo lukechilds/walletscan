@@ -23,7 +23,7 @@ python3 test/make-image.py "$tmp/disk.img" "$tmp/archives"
 
 # Full scan with the footprint patterns, two threads.
 ./walletscan -q -j 2 -p patterns/footprint.txt -o "$tmp/disk.tsv" "$tmp/disk.img"
-./walletscan-analyze -o "$tmp/report" -p wrong -p hunter2 "$tmp/disk.tsv" >/dev/null
+./walletscan-analyze -o "$tmp/report" -p wrong -p hunter2 -p hunter3 -p hunter4 -p hunter5 -p hunter6 "$tmp/disk.tsv" >/dev/null
 expect report/report.txt "[wif_uncompressed] address 1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm"
 expect disk.tsv "wif_compressed_u16	KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn"
 expect report/report.txt "[wif_compressed] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH"
@@ -38,6 +38,15 @@ expect report/report.txt "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4  (disk)"
 expect report/report.txt "[bci_address_url]"
 expect report/secrets.txt "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
 expect report/secrets.txt "der_privkey	KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn"
+expect report/report.txt "-> DECRYPTED with 'hunter3'"
+expect report/report.txt "[blockchain.info key] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH"
+expect report/report.txt "[backup key] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH"
+expect report/secrets.txt "legal winner thank year wave sausage worth useful legal winner thank yellow"
+expect report/report.txt "[zprv] extended private key at disk @ byte 11534342"
+expect report/report.txt "-> Electrum xprv DECRYPTED with 'hunter5'"
+expect report/report.txt "-> Electrum seed DECRYPTED with 'hunter5'"
+expect report/report.txt "[Electrum 2.8+ encrypted wallet] at disk @ byte 13631488"
+expect report/report.txt "-> DECRYPTED with 'hunter6'"
 
 # Single thread, a byte range, and patterns only (no built-in detectors).
 echo "1048576 2097152" >"$tmp/ranges"

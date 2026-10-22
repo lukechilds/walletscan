@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/lukechilds/walletscan/actions/workflows/ci.yml/badge.svg)](https://github.com/lukechilds/walletscan/actions/workflows/ci.yml)
 
-`walletscan` reads a disk, disk image or file byte by byte looking for anything that can spend Bitcoin: Bitcoin Core `wallet.dat` keys, Electrum, blockchain.info, MultiBit and Armory wallets, WIF private keys, Casascius mini keys, BIP38 keys, xprvs and seed phrases.
+`walletscan` reads a disk, disk image or file byte by byte looking for anything that can spend Bitcoin: Bitcoin Core `wallet.dat` keys, Electrum, blockchain.info, MultiBit and Armory wallets, WIF private keys, Casascius mini keys, BIP38 keys, xprvs/zprvs and seed phrases.
 
 It ignores the filesystem completely, so it also finds deleted files, fragments of files that have since been overwritten, stale copies left behind by editors and defragmenters, swap, crash dumps and browser caches. If a wallet was ever written to the disk and those sectors haven't been reused, `walletscan` will find it.
 
@@ -66,25 +66,42 @@ Examples:
 
 ## Example
 
-This is the test disk from [`test/make-image.py`](test/make-image.py): 48 MiB of random data with well known (and worthless) test keys planted in it.
+This is the test disk from [`test/make-image.py`](test/make-image.py): 48 MiB of random data with well known (and worthless) test keys planted in it, some of them in encrypted wallets. `passwords.txt` holds their passwords, `hunter2` to `hunter6`.
 
 ```
 $ walletscan -p patterns/footprint.txt -o test-disk.tsv test-disk.img
-Done: scanned 48.0 MiB in 0s, 13 hits
+Done: scanned 48.0 MiB in 0s, 24 hits
 
-$ walletscan-analyze -p hunter2 test-disk.tsv
-13 hits analysed, 8 secrets written to walletscan-report/secrets.txt
+$ walletscan-analyze -P passwords.txt test-disk.tsv
+24 hits analysed, 24 secrets written to walletscan-report/secrets.txt
 Full report: walletscan-report/report.txt
 
 [wif_uncompressed] address 1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm  at test-disk @ byte 1048581
+[zprv] extended private key at test-disk @ byte 11534342
 [wif_compressed] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH  at test-disk @ byte 2097152
 [der] VERIFIED key, address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH  at test-disk @ byte 3145774
 [key record] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH  at test-disk @ byte 3145728
+[bip39] 12-word phrase at test-disk @ byte 10485760
 [bip39] 12-word phrase at test-disk @ byte 33554403
-[electrum_wallet] 1 hits, 1 distinct
+[electrum_wallet] 2 hits, 2 distinct
+    -> Electrum seed DECRYPTED with 'hunter5'
 [blockchain_backup] 2 hits, 2 distinct
+[electrum_keystore] 1 hits, 1 distinct
+    -> Electrum xprv DECRYPTED with 'hunter5'
+[electrum_encrypted] 2 hits, 2 distinct
+[openssl/MultiBit backup] at test-disk @ byte 9437184
+    -> DECRYPTED with 'hunter4'
+    [backup key] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH
+[blockchain.info wallet backup] at test-disk @ byte 6291510
     -> DECRYPTED with 'hunter2'
-    [blockchain.info key] address 1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm / 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH
+    [blockchain.info key] address 1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm
+[blockchain.info wallet backup] at test-disk @ byte 8388608
+    -> DECRYPTED with 'hunter3'
+    [blockchain.info key] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH
+[Electrum 2.8+ encrypted wallet] at test-disk @ byte 13631488
+    -> DECRYPTED with 'hunter6'
+    -> Electrum seed DECRYPTED with 'hunter6'
+    -> Electrum xprv DECRYPTED with 'hunter6'
 [blockchain_name] 1 hits: test-disk x1
 [bci_address_url] 1 hits
 [bitcoin_uri] 1 hits
@@ -107,11 +124,11 @@ Raw hits are TSV, one per line: byte offset, hit type and the match with surroun
 | | |
 |---|---|
 | **Bitcoin Core** | `wallet.dat` key, ckey, mkey, defaultkey, pool and address book records. Unencrypted DER private keys are checked against their public key. Encrypted wallets are tried against the passwords and decrypted if one matches. `dumpwallet` exports. |
-| **Electrum** | 1.x and 2.x+ wallet files (seed version, master keys, keystores, encrypted `BIE1` files). Encrypted 1.x seeds are tried against the passwords. |
-| **blockchain.info** | Wallet JSON, `sharedKey`/`guid`, JSON (`"payload"`) backups. Encrypted backups are tried against the passwords and their keys are listed with addresses. |
-| **Other wallets** | MultiBit `.wallet` files and unencrypted key exports, Armory wallets, `bitcoin.conf` RPC passwords. |
-| **Private keys** | WIF (compressed and uncompressed), Casascius mini keys, BIP38 encrypted keys and xprvs, all checksum validated, in ASCII and UTF-16 (Windows apps and browser memory). |
-| **Seed phrases** | Runs of BIP39 or old Electrum words. Reported if they pass the BIP39 checksum, are an Electrum 2+ seed or a 12 word old Electrum seed. Add other lists with `-w`. |
+| **Electrum** | 1.x to 4.x wallet files (seed version, master keys, keystores, imported keys) and 2.8+ encrypted wallet files. Encrypted seeds, xprvs and keys, and encrypted files, are tried against the passwords. |
+| **blockchain.info** | Wallet JSON, `sharedKey`/`guid`, and encrypted backups of every version from 2011 on, including the early ones that are bare base64 with nothing around them. Backups are tried against the passwords, then second passwords, and their keys, xprvs and HD seeds are listed. |
+| **Other wallets** | MultiBit `.key` backups (encrypted and not), MultiBit `.wallet` files, Armory wallets, `bitcoin.conf` RPC passwords. Other OpenSSL encrypted text (`U2FsdGVkX1…`) is tried against the passwords too. |
+| **Private keys** | WIF (compressed and uncompressed), Casascius mini keys, BIP38 encrypted keys and xprv/yprv/zprv keys, all checksum validated, in ASCII and UTF-16 (Windows apps and browser memory). |
+| **Seed phrases** | Runs of BIP39 or old Electrum words, on one line, one per line or as a numbered list (put back in order, even from two columns). Reported if they pass the BIP39 checksum, are an Electrum 2+ seed or a 12 word old Electrum seed. Add other lists with `-w`. |
 | **Your patterns** | Anything in a `-p` pattern file, see below. |
 
 ## Comparison
@@ -128,19 +145,19 @@ The test disk is a 64 MiB ext4 file system with one of each wallet and key type 
 | Bitcoin Core wallet, unencrypted, compressed keys (2012) | ✓ 100/100 | ✓ 92/100 | ✗ | ✗ |
 | Bitcoin Core wallet, encrypted | ✓ 201 keys | ✓ 201 keys | ✗ | ◐ |
 | Electrum 1.x wallet | ✓ | ✗ | ✗ | ◐ |
-| Electrum 2.7 wallet | ◐ | ✗ | ✗ | ◐ |
-| Electrum 4 wallet | ◐ | ✗ | ✗ | ✓ |
-| blockchain.info wallet backup (2012) | ✗ | ✗ | ✗ | ◐ |
-| blockchain.info wallet backup, with second password | ✗ | ✗ | ✗ | ◐ |
-| MultiBit private key backup | ✗ | ✗ | ✗ | ◐ |
+| Electrum 2.7 wallet | ✓ | ✗ | ✗ | ◐ |
+| Electrum 4 wallet | ✓ | ✗ | ✗ | ✓ |
+| blockchain.info wallet backup (2012) | ✓ | ✗ | ✗ | ◐ |
+| blockchain.info wallet backup, with second password | ✓ | ✗ | ✗ | ◐ |
+| MultiBit private key backup | ✓ | ✗ | ✗ | ◐ |
 | BIP39 seed (12 words) in a text file | ✓ | ✗ | ✗ | ✗ |
-| BIP39 seed (24 words) as a numbered list | ✗ | ✗ | ✗ | ✓ |
+| BIP39 seed (24 words) as a numbered list | ✓ | ✗ | ✗ | ✓ |
 | WIF private key | ✓ | ✗ | ✗ | ✓ |
 | WIF private key in a UTF-16 text file | ✓ | ✗ | ✗ | ✗ |
 | WIF private key inside a zip file | ✓ | ✗ | ✗ | ✗ |
 | BIP38 encrypted private key | ✓ | ✗ | ✗ | ✓ |
 | BIP32 extended private key (xprv) | ✓ | ✗ | ✗ | ✓ |
-| **Still found after the files are deleted** | ◐ 11 of 12 | ✓ all 3 | ✓ all 1 | ✗ 0 of 11 |
+| **Still found after the files are deleted** | ◐ 15 of 16 | ✓ all 3 | ✓ all 1 | ✗ 0 of 11 |
 | **Time to search a 3.5 GiB disk** | 1.3 s (14 s with `-j 1`) | 7.1 s | 0.6 s | 208.1 s (its files) |
 
 - pywallet reads the bytes after each `key` record, but Berkeley DB stores a record's value before its key, so it gets each key from the next record and misses the last one on every page. When every encrypted key decrypts it also drops the unencrypted keys it found, so it's shown with its best result from runs with and without passwords.
@@ -157,7 +174,7 @@ Speed is measured on the [Ubuntu 24.04 cloud image](https://cloud-images.ubuntu.
 | keyhunter | raw disk, 3.5 GiB | 0.6 s | 6,075 MiB/s | 28 MiB |
 | walletfinder | 71,478 files, 1.5 GiB | 208.1 s | 8 MiB/s | 451 MiB |
 
-keyhunter is fastest because it searches for one byte string, the start of an uncompressed Bitcoin Core key. pywallet searches for three. walletscan checks every byte for 39 wallet signatures, base58 keys in ASCII and UTF-16 and runs of seed words. `walletscan-analyze` took 0.1 s on the hits. On a real disk the drive is the limit: a hard drive reads at 100-200 MiB/s.
+keyhunter is fastest because it searches for one byte string, the start of an uncompressed Bitcoin Core key. pywallet searches for three. walletscan checks every byte for 41 wallet signatures, base58 keys in ASCII and UTF-16, long base64 runs (encrypted backups with no markers) and runs of seed words. `walletscan-analyze` took 0.1 s on the hits. On a real disk the drive is the limit: a hard drive reads at 100-200 MiB/s.
 
 Run `bench/run.sh` to reproduce this. It needs Docker, takes about 15 minutes and downloads the tools at the commits tested and the 600 MB Ubuntu image.
 
