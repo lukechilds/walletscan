@@ -1,0 +1,724 @@
+/*
+ * walletscan - find Bitcoin wallets, private keys and seed phrases in raw bytes.
+ *
+ * Reads a disk, disk image, partition or file (only ever opened O_RDONLY) and
+ * writes one TSV line per hit:  offset <TAB> type <TAB> payload
+ *
+ * Detectors:
+ *   - binary/text signatures (Bitcoin Core wallet.dat records and DER private
+ *     keys, Electrum, blockchain.info, MultiBit, Armory, ...) with context;
+ *   - base58 runs that pass checksum validation: WIF private keys, Casascius
+ *     mini keys, BIP38 keys and xprv keys, in ASCII and UTF-16LE;
+ *   - runs of seed words (BIP39 / old Electrum, plus any -w lists);
+ *   - user patterns from -p files.
+ */
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <linux/fs.h>
+#endif
+#ifdef __APPLE__
+#include <sys/disk.h>
+#endif
+
+#include "wordlists.h"
+
+#define VERSION  "0.1.0"
+#define CHUNK    (32u << 20)   /* bytes each work item owns */
+#define PRE      (1u << 10)    /* look-behind so runs crossing a chunk start are seen whole */
+#define OVERLAP  (16u << 10)   /* look-ahead so hits near a chunk end are complete */
+#define PROGRESS_SECS 15
+
+typedef struct {
+    uint64_t lo, hi;           /* readable bytes (within one range) */
+    uint64_t own_lo, own_hi;   /* hits are reported only if they start here */
+} work_t;
+
+static int in_fd;
+static work_t *work;
+static size_t nwork;
+static atomic_size_t next_work;
+static atomic_uint_fast64_t bytes_done;
+static uint64_t bytes_total;
+static FILE *out;
+static pthread_mutex_t out_lock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_uint_fast64_t nhits;
+static atomic_int read_failed;   /* any read error: stop and exit non-zero */
+static atomic_int workers_done;
+static int min_seed_words = 12;
+
+/* ---- output ------------------------------------------------------------ */
+
+static void emit(uint64_t off, const char *type, const char *payload)
+{
+    pthread_mutex_lock(&out_lock);
+    fprintf(out, "%llu\t%s\t%s\n", (unsigned long long)off, type, payload);
+    fflush(out);   /* hits are rare: never lose any if the disk goes away */
+    pthread_mutex_unlock(&out_lock);
+    atomic_fetch_add(&nhits, 1);
+}
+
+/* Hex dump of buf[a, b). Caller frees. */
+static char *hexdump(const uint8_t *buf, size_t a, size_t b)
+{
+    static const char hx[] = "0123456789abcdef";
+    char *s = malloc((b - a) * 2 + 1), *p = s;
+    for (size_t i = a; i < b; i++) {
+        *p++ = hx[buf[i] >> 4];
+        *p++ = hx[buf[i] & 15];
+    }
+    *p = 0;
+    return s;
+}
+
+/* Printable rendering of buf[a, b): ASCII kept, everything else as \xNN. */
+static char *textdump(const uint8_t *buf, size_t a, size_t b)
+{
+    char *s = malloc((b - a) * 4 + 1), *p = s;
+    for (size_t i = a; i < b; i++) {
+        uint8_t c = buf[i];
+        if (c >= 0x20 && c < 0x7f && c != '\\')
+            *p++ = (char)c;
+        else
+            p += sprintf(p, "\\x%02x", c);
+    }
+    *p = 0;
+    return s;
+}
+
+/* ---- SHA-256 (FIPS 180-4), only used for checksums --------------------- */
+
+static const uint32_t K256[64] = {
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+};
+
+#define ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+
+static void sha256_block(uint32_t h[8], const uint8_t *p)
+{
+    uint32_t w[64], a, b, c, d, e, f, g, k;
+    for (int i = 0; i < 16; i++)
+        w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = ROR(w[i - 15], 7) ^ ROR(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = ROR(w[i - 2], 17) ^ ROR(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    a = h[0]; b = h[1]; c = h[2]; d = h[3]; e = h[4]; f = h[5]; g = h[6]; k = h[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t t1 = k + (ROR(e, 6) ^ ROR(e, 11) ^ ROR(e, 25)) + ((e & f) ^ (~e & g)) + K256[i] + w[i];
+        uint32_t t2 = (ROR(a, 2) ^ ROR(a, 13) ^ ROR(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+        k = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += k;
+}
+
+static void sha256(const uint8_t *data, size_t len, uint8_t out32[32])
+{
+    uint32_t h[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
+    uint8_t block[64];
+    size_t i = 0;
+    for (; i + 64 <= len; i += 64) sha256_block(h, data + i);
+    size_t rem = len - i;
+    memset(block, 0, 64);
+    memcpy(block, data + i, rem);
+    block[rem] = 0x80;
+    if (rem >= 56) {
+        sha256_block(h, block);
+        memset(block, 0, 64);
+    }
+    uint64_t bits = (uint64_t)len * 8;
+    for (int j = 0; j < 8; j++) block[63 - j] = (uint8_t)(bits >> (8 * j));
+    sha256_block(h, block);
+    for (int j = 0; j < 8; j++) {
+        out32[4 * j] = h[j] >> 24;
+        out32[4 * j + 1] = h[j] >> 16;
+        out32[4 * j + 2] = h[j] >> 8;
+        out32[4 * j + 3] = h[j];
+    }
+}
+
+/* ---- signatures -------------------------------------------------------- */
+
+enum { HEX, TEXT };
+
+typedef struct {
+    const char *name;
+    const char *pat;
+    size_t len;
+    size_t before, after;   /* context to capture around the match */
+    int fmt;
+} signature_t;
+
+#define S(name, pat, before, after, fmt) { name, pat, sizeof(pat) - 1, before, after, fmt }
+
+static const signature_t builtin_sigs[] = {
+    /* Bitcoin Core / bitcoind wallet.dat (Berkeley DB). The DER private key
+     * blobs are what actually hold unencrypted keys. */
+    S("der_privkey_uncompressed", "\x30\x82\x01\x13\x02\x01\x01\x04\x20", 0, 279, HEX),
+    S("der_privkey_compressed",   "\x30\x81\xd3\x02\x01\x01\x04\x20",     0, 214, HEX),
+    S("bdb_key",        "\x03key\x41\x04",      64, 160, HEX),
+    S("bdb_key",        "\x03key\x21\x02",      64, 160, HEX),
+    S("bdb_key",        "\x03key\x21\x03",      64, 160, HEX),
+    S("bdb_ckey",       "\x04" "ckey\x41\x04",  128, 192, HEX),
+    S("bdb_ckey",       "\x04" "ckey\x21\x02",  128, 192, HEX),
+    S("bdb_ckey",       "\x04" "ckey\x21\x03",  128, 192, HEX),
+    S("bdb_mkey",       "\x04mkey",             512, 512, HEX),
+    S("bdb_defaultkey", "\x0a" "defaultkey",    64, 128, HEX),
+    S("bdb_name",       "\x04name\x22",         0, 48, TEXT),
+    S("bdb_name",       "\x04name\x21",         0, 48, TEXT),
+    S("bdb_pool",       "\x04pool",             0, 64, HEX),
+    S("bitcoin_dumpwallet", "# Wallet dump created by Bitcoin", 0, 1024, TEXT),
+    S("wallet_dat_name", "wallet.dat",          96, 96, TEXT),
+    S("wallet_dat_name_u16", "w\0a\0l\0l\0e\0t\0.\0d\0a\0t\0", 128, 128, TEXT),
+
+    /* Electrum 1.x (Python dict literal) and 2.x+ (JSON). */
+    S("electrum_seed_version",     "seed_version",       256, 768, TEXT),
+    S("electrum_master_pubkey",    "master_public_key",  256, 512, TEXT),
+    S("electrum_master_privkeys",  "master_private_keys", 256, 512, TEXT),
+    S("electrum_use_encryption",   "use_encryption",     256, 512, TEXT),
+    S("electrum_keystore",         "\"keystore\"",       256, 768, TEXT),
+    S("electrum_encrypted_file",   "QklFMQ",             64, 256, TEXT),   /* base64("BIE1") */
+    S("electrum_name",             "electrum",           96, 160, TEXT),
+    S("electrum_name",             "Electrum",           96, 160, TEXT),
+
+    /* blockchain.info / blockchain.com wallets and backups. */
+    S("blockchain_name",           "blockchain.info",    128, 256, TEXT),
+    S("blockchain_name_u16",       "b\0l\0o\0c\0k\0c\0h\0a\0i\0n\0.\0i\0n\0f\0o\0", 128, 256, TEXT),
+    S("blockchain_sharedkey",      "sharedKey",          256, 768, TEXT),
+    S("blockchain_double_enc",     "double_encryption",  256, 768, TEXT),
+    S("blockchain_pbkdf2",         "pbkdf2_iterations",  512, 512, TEXT),
+    S("json_priv",                 "\"priv\"",           128, 256, TEXT),
+    S("json_payload",              "\"payload\"",        64, 512, TEXT),
+
+    /* Other wallets. */
+    S("multibit_wallet",  "org.bitcoin.production",       64, 256, HEX),
+    S("multibit_keyfile", "# KEEP YOUR PRIVATE KEYS SAFE", 0, 1024, TEXT),
+    S("armory_wallet",    "\xba" "WALLET\x00",            0, 256, HEX),
+    S("bitcoin_conf_rpc", "rpcpassword",                  128, 128, TEXT),
+    S("privkey_word",     "privkey",                      128, 256, TEXT),
+    S("mnemonic_word",    "mnemonic",                     128, 256, TEXT),
+    S("seed_key_py",      "'seed'",                       128, 256, TEXT),
+    S("seed_key_json",    "\"seed\"",                     128, 256, TEXT),
+};
+static signature_t *sigs;
+static size_t nsigs;
+static int patterns_only;   /* -P: only -p patterns, no key/seed detectors */
+
+/*
+ * Pattern files hold lines of "name<TAB>literal" (\xNN escapes allowed, lines
+ * starting with # ignored). Each pattern is also searched for as UTF-16LE
+ * under "<name>_u16".
+ */
+static void load_patterns(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) { perror(path); exit(1); }
+    char line[1024];
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        char *tab = strchr(line, '\t');
+        if (line[0] == '#' || !tab || !tab[1]) continue;
+        *tab = 0;
+        char *pat = malloc(strlen(tab + 1) + 1), *u16;
+        size_t len = 0;
+        for (char *p = tab + 1; *p; p++) {
+            unsigned v;
+            if (p[0] == '\\' && p[1] == 'x' && sscanf(p + 2, "%2x", &v) == 1) { pat[len++] = (char)v; p += 3; }
+            else pat[len++] = *p;
+        }
+        u16 = malloc(len * 2);
+        for (size_t i = 0; i < len; i++) { u16[2 * i] = pat[i]; u16[2 * i + 1] = 0; }
+        char *u16name = malloc(strlen(line) + 5);
+        sprintf(u16name, "%s_u16", line);
+        sigs = realloc(sigs, (nsigs + 2) * sizeof(*sigs));
+        sigs[nsigs++] = (signature_t){ strdup(line), pat, len, 200, 400, TEXT };
+        sigs[nsigs++] = (signature_t){ u16name, u16, len * 2, 400, 800, TEXT };
+    }
+    fclose(f);
+}
+
+/*
+ * All signatures are matched in a single pass: a bitmap of their first two
+ * bytes rejects almost every position, the rest are compared against the
+ * signatures starting with that byte. Cost doesn't grow with the pattern count.
+ */
+static uint8_t prefix2[65536 / 8];
+static size_t *by_first[256], nby_first[256];
+
+static void index_sigs(void)
+{
+    for (size_t k = 0; k < nsigs; k++) {
+        const uint8_t *p = (const uint8_t *)sigs[k].pat;
+        if (sigs[k].len == 0) continue;
+        for (unsigned second = 0; second < 256; second++) {
+            if (sigs[k].len > 1 && second != p[1]) continue;
+            unsigned key = p[0] | second << 8;
+            prefix2[key >> 3] |= 1 << (key & 7);
+        }
+        by_first[p[0]] = realloc(by_first[p[0]], (nby_first[p[0]] + 1) * sizeof(size_t));
+        by_first[p[0]][nby_first[p[0]]++] = k;
+    }
+}
+
+static void scan_sigs(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
+{
+    for (size_t i = 0; i < len; i++) {
+        unsigned key = buf[i] | (i + 1 < len ? buf[i + 1] : 0) << 8;
+        if (!(prefix2[key >> 3] & (1 << (key & 7)))) continue;
+        uint64_t off = base + i;
+        if (off < own_lo || off >= own_hi) continue;
+        for (size_t j = 0; j < nby_first[buf[i]]; j++) {
+            const signature_t *s = &sigs[by_first[buf[i]][j]];
+            if (s->len > len - i || memcmp(buf + i, s->pat, s->len)) continue;
+            size_t a = i > s->before ? i - s->before : 0;
+            size_t b = i + s->len + s->after;
+            if (b > len) b = len;
+            char *d = s->fmt == HEX ? hexdump(buf, a, b) : textdump(buf, a, b);
+            char *pl = malloc(strlen(d) + 32);
+            sprintf(pl, "%zu\t%s", i - a, d);   /* match position within context */
+            emit(off, s->name, pl);
+            free(pl);
+            free(d);
+        }
+    }
+}
+
+/* ---- base58 ------------------------------------------------------------ */
+
+static int8_t b58v[256];
+
+static void b58_init(void)
+{
+    static const char a[] = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    memset(b58v, -1, sizeof(b58v));
+    for (int i = 0; i < 58; i++) b58v[(uint8_t)a[i]] = (int8_t)i;
+}
+
+/* Decode s[0..n) into exactly outlen big-endian bytes; 0 on overflow. */
+static int b58dec(const char *s, int n, uint8_t *dst, int outlen)
+{
+    memset(dst, 0, outlen);
+    for (int i = 0; i < n; i++) {
+        unsigned carry = (unsigned)b58v[(uint8_t)s[i]];
+        for (int j = outlen - 1; j >= 0; j--) {
+            carry += 58u * dst[j];
+            dst[j] = carry & 0xff;
+            carry >>= 8;
+        }
+        if (carry) return 0;
+    }
+    return 1;
+}
+
+static int check4(const uint8_t *d, int n)  /* last 4 bytes = sha256d(rest)[0..4] */
+{
+    uint8_t h1[32], h2[32];
+    sha256(d, n - 4, h1);
+    sha256(h1, 32, h2);
+    return memcmp(h2, d + n - 4, 4) == 0;
+}
+
+/* Classify a complete base58 run; NULL if it is not a valid secret. */
+static const char *b58_classify(const char *s, int n)
+{
+    uint8_t d[96];
+    if (n == 51 && s[0] == '5') {
+        if (b58dec(s, n, d, 37) && d[0] == 0x80 && check4(d, 37)) return "wif_uncompressed";
+    } else if (n == 52 && (s[0] == 'K' || s[0] == 'L')) {
+        if (b58dec(s, n, d, 38) && d[0] == 0x80 && d[33] == 0x01 && check4(d, 38)) return "wif_compressed";
+    } else if ((n == 22 || n == 26 || n == 30) && s[0] == 'S') {
+        char t[32];
+        uint8_t h[32];
+        memcpy(t, s, n);
+        t[n] = '?';
+        sha256((uint8_t *)t, n + 1, h);
+        if (h[0] == 0) return "casascius_minikey";
+    } else if (n == 58 && s[0] == '6' && s[1] == 'P') {
+        if (b58dec(s, n, d, 43) && d[0] == 0x01 && (d[1] == 0x42 || d[1] == 0x43) && check4(d, 43)) return "bip38";
+    } else if (n == 111 && !memcmp(s, "xprv", 4)) {
+        if (b58dec(s, n, d, 82) && check4(d, 82)) return "xprv";
+    }
+    return NULL;
+}
+
+static void b58_run_end(const char *run, int n, uint64_t off, uint64_t own_lo, uint64_t own_hi, int u16)
+{
+    if (off < own_lo || off >= own_hi) return;
+    if (n != 22 && n != 26 && n != 30 && n != 51 && n != 52 && n != 58 && n != 111) return;
+    const char *t = b58_classify(run, n);
+    if (!t) return;
+    char name[48], pl[160];
+    snprintf(name, sizeof(name), "%s%s", t, u16 ? "_u16" : "");
+    snprintf(pl, sizeof(pl), "%.*s", n, run);
+    emit(off, name, pl);
+}
+
+/* ASCII: runs of base58 chars. UTF-16LE: runs of (base58 char, 0x00) pairs. */
+static void scan_b58(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
+{
+    char run[128];
+    int n = 0;
+    size_t start = 0;
+    for (size_t i = 0; i <= len; i++) {
+        int ok = i < len && b58v[buf[i]] >= 0;
+        if (ok) {
+            if (n == 0) start = i;
+            if (n < (int)sizeof(run)) run[n] = (char)buf[i];
+            n++;
+        } else if (n) {
+            if (n <= (int)sizeof(run)) b58_run_end(run, n, base + start, own_lo, own_hi, 0);
+            n = 0;
+        }
+    }
+    for (int align = 0; align < 2; align++) {
+        n = 0;
+        for (size_t i = align; i < len + 2; i += 2) {   /* last step flushes */
+            int ok = i + 1 < len && buf[i + 1] == 0 && b58v[buf[i]] >= 0;
+            if (ok) {
+                if (n == 0) start = i;
+                if (n < (int)sizeof(run)) run[n] = (char)buf[i];
+                n++;
+            } else if (n) {
+                if (n <= (int)sizeof(run)) b58_run_end(run, n, base + start, own_lo, own_hi, 1);
+                n = 0;
+            }
+        }
+    }
+}
+
+/* ---- seed words -------------------------------------------------------- */
+
+#define WSET_SIZE 32768
+#define WORD_MAX  16
+static char wset[WSET_SIZE][WORD_MAX];
+static size_t nwords;
+
+static uint32_t whash(const char *w, int n)
+{
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < n; i++) h = (h ^ (uint8_t)w[i]) * 16777619u;
+    return h;
+}
+
+static int wset_has(const char *w, int n)
+{
+    uint32_t h = whash(w, n) & (WSET_SIZE - 1);
+    while (wset[h][0]) {
+        if (strlen(wset[h]) == (size_t)n && !memcmp(wset[h], w, n)) return 1;
+        h = (h + 1) & (WSET_SIZE - 1);
+    }
+    return 0;
+}
+
+static void wset_add(const char *w, int n)
+{
+    if (wset_has(w, n)) return;
+    if (nwords >= WSET_SIZE / 2) { fprintf(stderr, "Error: too many seed words (max %d)\n", WSET_SIZE / 2); exit(1); }
+    uint32_t h = whash(w, n) & (WSET_SIZE - 1);
+    while (wset[h][0]) h = (h + 1) & (WSET_SIZE - 1);
+    memcpy(wset[h], w, n);
+    wset[h][n] = 0;
+    nwords++;
+}
+
+/* Add every lowercase a-z word (one per line) from a newline separated list. */
+static void add_words(const char *text, const char *src)
+{
+    while (*text) {
+        int n = (int)strcspn(text, "\r\n");
+        int ok = n > 0 && n < WORD_MAX;
+        for (int i = 0; ok && i < n; i++) ok = text[i] >= 'a' && text[i] <= 'z';
+        if (ok) wset_add(text, n);
+        else if (n > 0) fprintf(stderr, "Warning: skipping word \"%.*s\" from %s (only a-z words are supported)\n", n, text, src);
+        text += n;
+        text += strspn(text, "\r\n");
+    }
+}
+
+static void load_words(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) { perror(path); exit(1); }
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    rewind(f);
+    char *text = calloc(size + 1, 1);
+    if (fread(text, 1, size, f) != (size_t)size) { perror(path); exit(1); }
+    fclose(f);
+    add_words(text, path);
+    free(text);
+}
+
+/* Runs of >= min_seed_words list words separated by single spaces. */
+static void scan_seeds(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
+{
+    size_t wstart = 0, run_start = 0, run_end = 0;
+    int wlen = 0, count = 0;
+    for (size_t i = 0; i <= len; i++) {
+        uint8_t c = i < len ? buf[i] : 0;
+        if (c >= 'a' && c <= 'z') {
+            if (wlen == 0) wstart = i;
+            wlen++;
+            continue;
+        }
+        if (wlen) {
+            /* a word must not be glued to other letters/digits on its left */
+            int clean_left = wstart == 0 || !((buf[wstart - 1] >= 'A' && buf[wstart - 1] <= 'Z') ||
+                                              (buf[wstart - 1] >= '0' && buf[wstart - 1] <= '9'));
+            int clean_right = !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'));
+            if (wlen < WORD_MAX && clean_left && clean_right && wset_has((const char *)buf + wstart, wlen)) {
+                if (count == 0) run_start = wstart;
+                count++;
+                run_end = i;
+            } else {
+                goto flush;
+            }
+            wlen = 0;
+            if (c == ' ' && i + 1 < len && buf[i + 1] >= 'a' && buf[i + 1] <= 'z') continue;
+        }
+    flush:
+        wlen = 0;
+        if (count >= min_seed_words) {
+            uint64_t off = base + run_start;
+            if (off >= own_lo && off < own_hi && run_end - run_start < 4096) {
+                char *d = textdump(buf, run_start, run_end);
+                char name[32];
+                snprintf(name, sizeof(name), "seed_words_%d", count);
+                emit(off, name, d);
+                free(d);
+            }
+        }
+        count = 0;
+    }
+}
+
+/* ---- driver ------------------------------------------------------------ */
+
+static void *worker(void *arg)
+{
+    (void)arg;
+    uint8_t *buf = malloc(PRE + CHUNK + OVERLAP);
+    for (;;) {
+        size_t w = atomic_fetch_add(&next_work, 1);
+        if (w >= nwork || atomic_load(&read_failed)) break;
+        work_t *it = &work[w];
+        size_t want = it->hi - it->lo, got = 0;
+        while (got < want) {
+            ssize_t r = pread(in_fd, buf + got, want - got, (off_t)(it->lo + got));
+            if (r <= 0) {
+                fprintf(stderr, "Error: read failed at byte %llu, stopping\n", (unsigned long long)(it->lo + got));
+                atomic_store(&read_failed, 1);
+                break;
+            }
+            got += r;
+        }
+        if (atomic_load(&read_failed)) break;
+        scan_sigs(buf, got, it->lo, it->own_lo, it->own_hi);
+        if (!patterns_only) {
+            scan_b58(buf, got, it->lo, it->own_lo, it->own_hi);
+            scan_seeds(buf, got, it->lo, it->own_lo, it->own_hi);
+        }
+        atomic_fetch_add(&bytes_done, it->own_hi - it->own_lo);
+    }
+    free(buf);
+    atomic_fetch_add(&workers_done, 1);
+    return NULL;
+}
+
+/* Size of a regular file or block/character device, 0 if unknown. */
+static uint64_t input_size(int fd)
+{
+    struct stat st;
+    if (fstat(fd, &st) < 0) return 0;
+    if (S_ISREG(st.st_mode)) return (uint64_t)st.st_size;
+#ifdef BLKGETSIZE64
+    uint64_t bytes;
+    if (ioctl(fd, BLKGETSIZE64, &bytes) == 0) return bytes;
+#endif
+#ifdef DKIOCGETBLOCKCOUNT
+    uint64_t count;
+    uint32_t bsize;
+    if (ioctl(fd, DKIOCGETBLOCKCOUNT, &count) == 0 && ioctl(fd, DKIOCGETBLOCKSIZE, &bsize) == 0)
+        return count * bsize;
+#endif
+    off_t end = lseek(fd, 0, SEEK_END);
+    return end > 0 ? (uint64_t)end : 0;
+}
+
+static void add_range(uint64_t a, uint64_t b)
+{
+    static size_t cap;
+    if (b <= a) return;
+    bytes_total += b - a;
+    for (uint64_t s = a; s < b; s += CHUNK) {
+        uint64_t e = s + CHUNK < b ? s + CHUNK : b;
+        if (nwork == cap) work = realloc(work, (cap = cap ? cap * 2 : 1024) * sizeof(*work));
+        work[nwork++] = (work_t){
+            .lo = s - a >= PRE ? s - PRE : a,
+            .hi = e + OVERLAP < b ? e + OVERLAP : b,
+            .own_lo = s, .own_hi = e,
+        };
+    }
+}
+
+static void show_help(void)
+{
+    printf("walletscan " VERSION "\n"
+           "\n"
+           "Usage: walletscan [options] <input>\n"
+           "\n"
+           "Scans a disk, disk image, partition or file byte by byte for Bitcoin wallets,\n"
+           "private keys and seed phrases. The input is only ever opened read-only.\n"
+           "\n"
+           "Options:\n"
+           "  -o   Write hits to a file instead of stdout\n"
+           "  -j   Number of scan threads [number of CPUs]\n"
+           "  -r   Only scan the byte ranges listed in a file (\"start end\" per line)\n"
+           "  -p   Also search for the patterns in a file (can be repeated)\n"
+           "  -P   Only search for -p patterns, disable the built-in detectors\n"
+           "  -w   Extra seed word list, one word per line (can be repeated)\n"
+           "  -m   Minimum words in a row to report as a seed phrase [12]\n"
+           "  -q   Don't print progress\n"
+           "  -h   Display this help and exit\n"
+           "\n"
+           "Examples:\n"
+           "  $ walletscan -o hits.tsv /dev/sdb\n"
+           "  $ walletscan -o hits.tsv old-laptop.img\n"
+           "  $ walletscan -j 1 -p patterns/footprint.txt -o hits.tsv /dev/disk4\n"
+           "  $ walletscan -P -p patterns/hiberfil.txt -o hiberfil.tsv disk.img\n");
+}
+
+/* "12.3 GiB", "456.7 MiB", ... */
+static const char *human(uint64_t bytes, char *buf)
+{
+    static const char *units[] = { "B", "KiB", "MiB", "GiB", "TiB" };
+    double v = (double)bytes;
+    int u = 0;
+    while (v >= 1024 && u < 4) { v /= 1024; u++; }
+    sprintf(buf, u ? "%.1f %s" : "%.0f %s", v, units[u]);
+    return buf;
+}
+
+static double elapsed(const struct timespec *t0)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (t.tv_sec - t0->tv_sec) + (t.tv_nsec - t0->tv_nsec) / 1e9;
+}
+
+int main(int argc, char **argv)
+{
+    const char *out_path = NULL, *ranges_path = NULL;
+    const char **pattern_files = calloc(argc, sizeof(char *));
+    const char **word_files = calloc(argc, sizeof(char *));
+    int npattern_files = 0, nword_files = 0, quiet = 0, opt;
+    long nthreads = sysconf(_SC_NPROCESSORS_ONLN);
+
+    while ((opt = getopt(argc, argv, "ho:j:r:p:Pw:m:q")) != -1) {
+        switch (opt) {
+        case 'o': out_path = optarg; break;
+        case 'j': nthreads = atol(optarg); break;
+        case 'r': ranges_path = optarg; break;
+        case 'p': pattern_files[npattern_files++] = optarg; break;
+        case 'P': patterns_only = 1; break;
+        case 'w': word_files[nword_files++] = optarg; break;
+        case 'm': min_seed_words = atoi(optarg); break;
+        case 'q': quiet = 1; break;
+        case 'h': show_help(); return 0;
+        default: show_help(); return 2;
+        }
+    }
+    if (optind != argc - 1) {
+        show_help();
+        return 2;
+    }
+    const char *input = argv[optind];
+    if (nthreads < 1) nthreads = 1;
+    if (min_seed_words < 2) min_seed_words = 2;
+    if (patterns_only && !npattern_files) {
+        fprintf(stderr, "Error: -P needs at least one -p pattern file\n");
+        return 2;
+    }
+
+    b58_init();
+    add_words(wordlist_bip39_english, "built-in BIP39 list");
+    add_words(wordlist_electrum_old, "built-in old Electrum list");
+    for (int i = 0; i < nword_files; i++) load_words(word_files[i]);
+    if (!patterns_only) {
+        nsigs = sizeof(builtin_sigs) / sizeof(builtin_sigs[0]);
+        sigs = malloc(sizeof(builtin_sigs));
+        memcpy(sigs, builtin_sigs, sizeof(builtin_sigs));
+    }
+    for (int i = 0; i < npattern_files; i++) load_patterns(pattern_files[i]);
+    index_sigs();
+
+    in_fd = open(input, O_RDONLY);
+    if (in_fd < 0) { perror(input); return 1; }
+
+    if (ranges_path) {
+        FILE *rf = fopen(ranges_path, "r");
+        if (!rf) { perror(ranges_path); return 1; }
+        unsigned long long a, b;
+        while (fscanf(rf, "%llu %llu", &a, &b) == 2) add_range(a, b);
+        fclose(rf);
+    } else {
+        uint64_t size = input_size(in_fd);
+        if (!size) {
+            fprintf(stderr, "Error: can't tell how big %s is, pass its byte ranges with -r\n", input);
+            return 1;
+        }
+        add_range(0, size);
+    }
+
+    out = out_path ? fopen(out_path, "w") : stdout;
+    if (!out) { perror(out_path); return 1; }
+    setvbuf(out, NULL, _IOFBF, 1 << 20);
+
+    pthread_t *th = calloc(nthreads, sizeof(*th));
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (long i = 0; i < nthreads; i++) pthread_create(&th[i], NULL, worker, NULL);
+
+    for (int tick = 1; atomic_load(&workers_done) < nthreads; tick++) {
+        usleep(100000);
+        if (quiet || tick % (PROGRESS_SECS * 10)) continue;
+        double secs = elapsed(&t0);
+        uint64_t d = atomic_load(&bytes_done);
+        char a[32], b[32];
+        fprintf(stderr, "%6.0fs  %10s / %s  %5.1f%%  %6.0f MiB/s  %llu hits\n", secs, human(d, a),
+                human(bytes_total, b), 100.0 * d / bytes_total, d / 1048576.0 / secs,
+                (unsigned long long)atomic_load(&nhits));
+    }
+    for (long i = 0; i < nthreads; i++) pthread_join(th[i], NULL);
+    if (out != stdout) fclose(out);
+    else fflush(out);
+    if (!quiet) {
+        char a[32];
+        fprintf(stderr, "Done: scanned %s in %.0fs, %llu hits\n", human(bytes_total, a),
+                elapsed(&t0), (unsigned long long)atomic_load(&nhits));
+    }
+    if (atomic_load(&read_failed)) {
+        fprintf(stderr, "Error: scan incomplete, stopped after a read error\n");
+        return 3;
+    }
+    return 0;
+}

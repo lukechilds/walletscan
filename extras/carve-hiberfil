@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""
+carve-hiberfil - decompress Windows hibernation file remnants found on a disk.
+
+Windows XP - 7 compress RAM into hiberfil.sys as Xpress blocks: an
+"\\x81\\x81xpress" magic, a 32 byte header (byte 8 = pages - 1, bytes 9..11 =
+compressed size) then up to 16 pages compressed with plain LZ77 Xpress
+(MS-XCA 2.4). Old hibernation files leave thousands of these blocks in free
+space. A wallet that was open when the machine hibernated is in there, but
+compressed, so a raw scan can't see it.
+
+Find the blocks with walletscan, decompress them with this, then scan the
+result:
+
+  walletscan -P -p patterns/hiberfil.txt -o hiberfil.tsv disk.img
+  carve-hiberfil -o ram.bin disk.img hiberfil.tsv
+  walletscan -p patterns/web-wallet.txt -o ram.tsv ram.bin
+"""
+import getopt
+import os
+import struct
+import sys
+
+VERSION = "0.1.0"
+PAGE = 4096
+MAGIC = b"\x81\x81xpress"
+
+
+def human(n):
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def show_help():
+    print(f"""carve-hiberfil {VERSION}
+
+Usage: carve-hiberfil [options] <input> <hits.tsv>
+
+Decompresses the Windows XP - 7 hibernation file blocks found by
+"walletscan -P -p patterns/hiberfil.txt" into one file of RAM pages.
+
+Options:
+  -o   Output file [hiberfil-ram.bin]
+  -h   Display this help and exit
+
+<output>.index.tsv maps output offsets back to disk offsets:
+  output-offset  length  disk-offset  pages
+
+Examples:
+  $ carve-hiberfil disk.img hiberfil.tsv
+  $ carve-hiberfil -o ram.bin /dev/sdb hiberfil.tsv""")
+
+
+def block_geometry(hdr):
+    pages = hdr[8] + 1
+    size = (((hdr[11] << 24) | (hdr[10] << 16) | (hdr[9] << 8)) >> 10) + 1
+    if size % 8:
+        size = (size & ~7) + 8
+    return pages, size
+
+
+def xpress_decompress(src, out_len):
+    """Plain LZ77 Xpress (MS-XCA 2.4.4). Stops at out_len or end of input."""
+    out = bytearray()
+    ip = 0
+    flags = flag_count = 0
+    half_byte_pos = 0
+    n = len(src)
+    while len(out) < out_len:
+        if flag_count == 0:
+            if ip + 4 > n:
+                break
+            flags = struct.unpack_from("<I", src, ip)[0]
+            ip += 4
+            flag_count = 32
+        flag_count -= 1
+        if not flags & (1 << flag_count):
+            if ip >= n:
+                break
+            out.append(src[ip])
+            ip += 1
+            continue
+        if ip + 2 > n:
+            break
+        match = struct.unpack_from("<H", src, ip)[0]
+        ip += 2
+        length = match & 7
+        offset = (match >> 3) + 1
+        if length == 7:
+            if half_byte_pos == 0:
+                if ip >= n:
+                    break
+                length = src[ip] & 15
+                half_byte_pos = ip
+                ip += 1
+            else:
+                length = src[half_byte_pos] >> 4
+                half_byte_pos = 0
+            if length == 15:
+                if ip >= n:
+                    break
+                length = src[ip]
+                ip += 1
+                if length == 255:
+                    if ip + 2 > n:
+                        break
+                    length = struct.unpack_from("<H", src, ip)[0]
+                    ip += 2
+                    if length == 0:
+                        if ip + 4 > n:
+                            break
+                        length = struct.unpack_from("<I", src, ip)[0]
+                        ip += 4
+                    if length < 15 + 7:
+                        raise ValueError("bad match length")
+                    length -= 15 + 7
+                length += 15
+            length += 7
+        length += 3
+        start = len(out) - offset
+        if start < 0:
+            raise ValueError("match before start of output")
+        if offset >= length:
+            out += out[start:start + length]
+        else:
+            for k in range(length):
+                out.append(out[start + k])
+    return bytes(out[:out_len])
+
+
+def main():
+    try:
+        opts, args = getopt.getopt(sys.argv[1:], "ho:")
+    except getopt.GetoptError as e:
+        print(f"Error: {e}\n", file=sys.stderr)
+        show_help()
+        sys.exit(2)
+    out_path = "hiberfil-ram.bin"
+    for opt, val in opts:
+        if opt == "-h":
+            show_help()
+            return
+        out_path = val
+    if len(args) != 2:
+        show_help()
+        sys.exit(2)
+    source, hits_path = args
+
+    with open(hits_path, encoding="latin-1") as f:
+        offsets = sorted({int(line.split("\t", 1)[0]) for line in f
+                          if line.split("\t", 2)[1:2] == ["hiber_xpress"]})
+    if not offsets:
+        sys.exit(f"Error: no hiber_xpress hits in {hits_path}")
+
+    fd = os.open(source, os.O_RDONLY)
+    sep = b"\0" * 32
+    pos = ok = bad = 0
+    with open(out_path, "wb") as blob, open(out_path + ".index.tsv", "w") as idx:
+        for i, off in enumerate(offsets):
+            buf = os.pread(fd, 32 + 16 * PAGE, off)
+            if buf[:8] != MAGIC:
+                bad += 1
+                continue
+            pages, size = block_geometry(buf)
+            want = pages * PAGE
+            data = buf[32:32 + size]
+            try:
+                plain = data if size == want else xpress_decompress(data, want)
+            except (ValueError, IndexError):
+                bad += 1    # the magic appearing inside some program, not a real block
+                continue
+            idx.write(f"{pos}\t{len(plain)}\t{off}\t{pages}\n")
+            blob.write(plain + sep)
+            pos += len(plain) + len(sep)
+            ok += 1
+            if (i + 1) % 1000 == 0:
+                print(f"{i + 1}/{len(offsets)} blocks, {human(pos)} out", file=sys.stderr)
+    os.close(fd)
+    print(f"Done: {ok} blocks decompressed, {bad} unusable, {human(pos)} of RAM written to {out_path}")
+
+
+if __name__ == "__main__":
+    main()

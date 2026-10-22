@@ -1,0 +1,13 @@
+# Web wallet structures, e.g. a decrypted blockchain.info wallet in browser
+# memory, swap or a hibernation file. Use on RAM dumps / carved hiberfil data.
+#
+# Format: name<TAB>literal (\xNN escapes allowed). UTF-16LE variants are added
+# automatically as <name>_u16.
+web_wallet	"sharedKey"
+web_wallet	"guid"
+web_wallet	"keys":[
+web_wallet	"priv":"
+web_wallet	"addr":"
+web_wallet	double_encryption
+web_wallet	MyWallet
+web_wallet	my-wallet

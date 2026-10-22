@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""
+unpack-archives - unpack what a raw byte scan can't read.
+
+Walks files and folders (e.g. a read-only mounted disk image), unpacks every
+archive and document recursively (zip/rar/7z/tar/gz/bz2/xz, Office and
+OpenDocument files, PDF Flate streams; encrypted archives are tried with the
+-p passwords) and appends every unpacked member to one blob file. Scan the
+blob with walletscan, then map hit offsets back to files with -l.
+"""
+import bz2
+import getopt
+import gzip
+import io
+import lzma
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zipfile
+import zlib
+
+VERSION = "0.1.0"
+MAX_MEMBER = 512 << 20      # don't keep single unpacked members above 512 MiB
+MAX_DEPTH = 4
+CONTAINER = re.compile(r"\.(zip|zipx|jar|rar|7z|gz|tgz|bz2|tbz2?|xz|txz|lzma|tar|docx|xlsx|pptx|odt|ods|odp|pdf|epub)$", re.I)
+SEP = b"\n" + b"\0" * 20
+
+
+def show_help():
+    print(f"""unpack-archives {VERSION}
+
+Usage: unpack-archives [options] <file|folder>...
+       unpack-archives -l <offset> [-o dir]
+
+Unpacks every archive and document under the given paths, recursively, into
+one blob for walletscan to scan. rar and 7z need 7z or unar installed.
+
+Options:
+  -o   Output directory [unpacked]
+  -p   Try this password on encrypted archives (can be repeated)
+  -P   Try every password in a file, one per line
+  -s   Skip archives bigger than this many MiB [2048]
+  -l   Look up which archive member a blob offset belongs to
+  -h   Display this help and exit
+
+Examples:
+  $ unpack-archives /mnt/old-laptop/Users
+  $ walletscan -o unpacked.tsv unpacked/blob.bin
+  $ unpack-archives -l 123456789""")
+
+
+def human(n):
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+class Blob:
+    def __init__(self, out_dir):
+        self.f = open(os.path.join(out_dir, "blob.bin"), "wb")
+        self.idx = open(os.path.join(out_dir, "index.tsv"), "w", errors="backslashreplace")
+        self.pos = 0
+
+    def add(self, label, data):
+        if not data:
+            return
+        self.idx.write(f"{self.pos}\t{len(data)}\t{label}\n")
+        self.f.write(data + SEP)
+        self.pos += len(data) + len(SEP)
+
+    def close(self):
+        self.f.close()
+        self.idx.close()
+
+
+def pdf_streams(data):
+    out = []
+    for m in re.finditer(rb"stream\r?\n", data):
+        start = m.end()
+        end = data.find(b"endstream", start)
+        if end < 0:
+            continue
+        try:
+            out.append(zlib.decompressobj().decompress(data[start:end], 64 << 20))
+        except zlib.error:
+            pass
+    return b"\n".join(out)
+
+
+def unpack(data, label, depth, blob, notes, passwords):
+    """Add every member inside `data` to the blob, recursing into nested archives."""
+    low = label.lower()
+    if depth > MAX_DEPTH:
+        return
+    members = []
+    try:
+        if data[:4] == b"PK\x03\x04" or low.endswith((".zip", ".zipx", ".jar", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".epub")):
+            z = zipfile.ZipFile(io.BytesIO(data))
+            for info in z.infolist():
+                if info.is_dir() or info.file_size > MAX_MEMBER:
+                    continue
+                if info.flag_bits & 1:
+                    got = None
+                    for pw in passwords:
+                        try:
+                            got = z.read(info, pwd=pw.encode())
+                            notes.append(f"ENCRYPTED zip member opened with {pw!r}: {label} :: {info.filename}")
+                            break
+                        except Exception:
+                            continue
+                    if got is None:
+                        notes.append(f"ENCRYPTED zip member, no password worked: {label} :: {info.filename}")
+                        continue
+                    members.append((info.filename, got))
+                else:
+                    try:
+                        members.append((info.filename, z.read(info)))
+                    except Exception as e:
+                        notes.append(f"zip member error {label} :: {info.filename}: {e}")
+        elif data[:2] == b"\x1f\x8b":
+            members.append((label.rsplit(".", 1)[0], gzip.GzipFile(fileobj=io.BytesIO(data)).read(MAX_MEMBER)))
+        elif data[:3] == b"BZh":
+            members.append((label.rsplit(".", 1)[0], bz2.BZ2Decompressor().decompress(data, MAX_MEMBER)))
+        elif data[:6] == b"\xfd7zXZ\x00" or low.endswith(".lzma"):
+            members.append((label.rsplit(".", 1)[0], lzma.LZMADecompressor().decompress(data, MAX_MEMBER)))
+        elif len(data) > 262 and data[257:262] == b"ustar":
+            t = tarfile.open(fileobj=io.BytesIO(data))
+            for m in t.getmembers():
+                if m.isfile() and m.size <= MAX_MEMBER:
+                    members.append((m.name, t.extractfile(m).read()))
+        elif data[:4] == b"%PDF":
+            members.append(("pdf-streams", pdf_streams(data)))
+        elif data[:6] in (b"Rar!\x1a\x07", b"7z\xbc\xaf\x27\x1c"):
+            members.extend(seven_zip(data, label, notes, passwords))
+        else:
+            return
+    except Exception as e:
+        notes.append(f"unpack error {label}: {type(e).__name__}: {e}")
+        return
+    for name, content in members:
+        sub = f"{label} :: {name}"
+        blob.add(sub, content)
+        unpack(content, sub, depth + 1, blob, notes, passwords)
+
+
+def seven_zip(data, label, notes, passwords):
+    tool = shutil.which("7z") or shutil.which("7zz")
+    if not tool and not shutil.which("unar"):
+        notes.append(f"skipped (install 7z or unar to open rar/7z): {label}")
+        return []
+    members = []
+    with tempfile.TemporaryDirectory() as td:
+        arc = os.path.join(td, "archive")
+        with open(arc, "wb") as f:
+            f.write(data)
+        dest = os.path.join(td, "x")
+        ok = False
+        for pw in passwords if tool else []:
+            shutil.rmtree(dest, ignore_errors=True)
+            r = subprocess.run([tool, "x", "-y", f"-p{pw}", f"-o{dest}", arc],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600)
+            if r.returncode == 0:
+                ok = True
+                if pw:
+                    notes.append(f"ENCRYPTED archive opened with {pw!r}: {label}")
+                break
+            if "password" not in r.stderr.decode(errors="replace").lower():
+                break
+        if not ok and shutil.which("unar"):
+            shutil.rmtree(dest, ignore_errors=True)
+            r = subprocess.run(["unar", "-f", "-q", "-o", dest, arc], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE, timeout=600)
+            ok = r.returncode == 0
+        if not ok:
+            notes.append(f"could not open (encrypted or damaged): {label}")
+        for root, _, files in os.walk(dest):
+            for fn in files:
+                p = os.path.join(root, fn)
+                if os.path.getsize(p) <= MAX_MEMBER:
+                    with open(p, "rb") as f:
+                        members.append((os.path.relpath(p, dest), f.read()))
+    return members
+
+
+def candidates(paths, max_size):
+    for path in paths:
+        if os.path.isfile(path):
+            yield path
+            continue
+        for root, dirs, files in os.walk(path):
+            dirs.sort()
+            for fn in sorted(files):
+                p = os.path.join(root, fn)
+                if not CONTAINER.search(fn) or os.path.islink(p):
+                    continue
+                try:
+                    size = os.path.getsize(p)
+                except OSError:
+                    continue
+                if 0 < size <= max_size:
+                    yield p
+
+
+def lookup(out_dir, offset):
+    with open(os.path.join(out_dir, "index.tsv"), encoding="utf-8", errors="replace") as f:
+        for line in f:
+            pos, length, label = line.rstrip("\n").split("\t", 2)
+            if int(pos) <= offset < int(pos) + int(length):
+                print(f"{label}\t(byte {offset - int(pos)} of {length})")
+                return
+    sys.exit(f"Error: offset {offset} is not inside any unpacked member")
+
+
+def main():
+    try:
+        opts, args = getopt.getopt(sys.argv[1:], "ho:p:P:s:l:")
+    except getopt.GetoptError as e:
+        print(f"Error: {e}\n", file=sys.stderr)
+        show_help()
+        sys.exit(2)
+    out_dir, passwords, max_size, look = "unpacked", [""], 2048 << 20, None
+    for opt, val in opts:
+        if opt == "-h":
+            show_help()
+            return
+        if opt == "-o":
+            out_dir = val
+        elif opt == "-p":
+            passwords.append(val)
+        elif opt == "-P":
+            with open(val, encoding="utf-8", errors="surrogateescape") as f:
+                passwords += [line.rstrip("\r\n") for line in f if line.rstrip("\r\n")]
+        elif opt == "-s":
+            max_size = int(val) << 20
+        elif opt == "-l":
+            look = int(val)
+    if look is not None:
+        lookup(out_dir, look)
+        return
+    if not args:
+        show_help()
+        sys.exit(2)
+    passwords = list(dict.fromkeys(passwords))
+
+    os.makedirs(out_dir, exist_ok=True)
+    blob, notes = Blob(out_dir), []
+    n = total = 0
+    for path in candidates(args, max_size):
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError as e:
+            notes.append(f"read error {path}: {e}")
+            continue
+        n += 1
+        total += len(data)
+        try:
+            unpack(data, path, 0, blob, notes, passwords)
+        except Exception as e:                      # one bad archive mustn't stop the run
+            notes.append(f"failed {path}: {type(e).__name__}: {e}")
+        if n % 100 == 0:
+            log(f"{n} archives, {human(total)} read, {human(blob.pos)} unpacked")
+    blob.close()
+    with open(os.path.join(out_dir, "notes.txt"), "w", errors="backslashreplace") as f:
+        f.write("".join(x + "\n" for x in notes))
+    locked = sum("no password worked" in x or "could not open" in x for x in notes)
+    print(f"Done: {n} archives, {human(total)} read, {human(blob.pos)} unpacked to "
+          f"{os.path.join(out_dir, 'blob.bin')}, {locked} still locked (see notes.txt)")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,235 @@
+# walletscan
+
+> Find lost Bitcoin wallets, keys and seed phrases on old disks
+
+[![CI](https://github.com/lukechilds/walletscan/actions/workflows/ci.yml/badge.svg)](https://github.com/lukechilds/walletscan/actions/workflows/ci.yml)
+
+`walletscan` reads a disk, disk image or file byte by byte looking for anything that can spend Bitcoin: Bitcoin Core `wallet.dat` keys, Electrum, blockchain.info, MultiBit and Armory wallets, WIF private keys, Casascius mini keys, BIP38 keys, xprvs and seed phrases.
+
+It ignores the filesystem completely, so it also finds deleted files, fragments of files that have since been overwritten, stale copies left behind by editors and defragmenters, swap, crash dumps and browser caches. If a wallet was ever written to the disk and those sectors haven't been reused, `walletscan` will find it.
+
+Raw scans are noisy, random data matches wallet signatures all the time. `walletscan-analyze` separates the real thing from the noise by validating every hit cryptographically. Private keys must be valid secp256k1 keys and match the public key stored next to them, seed phrases must pass their checksum and wallet records must parse. Encrypted wallets are tried against any passwords you give it.
+
+Even if no keys survived, the hits tell you where to look next. Addresses you looked up on block explorers, blockchain.info wallet IDs, exchanges and wallet software you used are all reported.
+
+The scanner is a single dependency free C file. Inputs are only ever opened read-only, hits are flushed to disk as soon as they're found and a read error stops the scan with a non-zero exit code instead of silently skipping data.
+
+## Usage
+
+```
+$ walletscan -h
+walletscan 0.1.0
+
+Usage: walletscan [options] <input>
+
+Scans a disk, disk image, partition or file byte by byte for Bitcoin wallets,
+private keys and seed phrases. The input is only ever opened read-only.
+
+Options:
+  -o   Write hits to a file instead of stdout
+  -j   Number of scan threads [number of CPUs]
+  -r   Only scan the byte ranges listed in a file ("start end" per line)
+  -p   Also search for the patterns in a file (can be repeated)
+  -P   Only search for -p patterns, disable the built-in detectors
+  -w   Extra seed word list, one word per line (can be repeated)
+  -m   Minimum words in a row to report as a seed phrase [12]
+  -q   Don't print progress
+  -h   Display this help and exit
+
+Examples:
+  $ walletscan -o hits.tsv /dev/sdb
+  $ walletscan -o hits.tsv old-laptop.img
+  $ walletscan -j 1 -p patterns/footprint.txt -o hits.tsv /dev/disk4
+  $ walletscan -P -p patterns/hiberfil.txt -o hiberfil.tsv disk.img
+```
+
+```
+$ walletscan-analyze -h
+walletscan-analyze 0.1.0
+
+Usage: walletscan-analyze [options] <hits.tsv>...
+
+Validates walletscan hits and writes a report of everything that could
+control Bitcoin. Secrets go to a separate secrets.txt (mode 600).
+
+Options:
+  -o   Output directory [walletscan-report]
+  -p   Try this password on encrypted wallets (can be repeated)
+  -P   Try every password in a file, one per line
+  -h   Display this help and exit
+
+Examples:
+  $ walletscan-analyze hits.tsv
+  $ walletscan-analyze -o report -p hunter2 -p Hunter2 laptop.tsv desktop.tsv
+  $ walletscan-analyze -P passwords.txt hits.tsv
+```
+
+## Example
+
+This is the test disk from [`test/make-image.py`](test/make-image.py): 48 MiB of random data with well known (and worthless) test keys planted in it.
+
+```
+$ walletscan -p patterns/footprint.txt -o test-disk.tsv test-disk.img
+Done: scanned 48.0 MiB in 0s, 13 hits
+
+$ walletscan-analyze -p hunter2 test-disk.tsv
+13 hits analysed, 8 secrets written to walletscan-report/secrets.txt
+Full report: walletscan-report/report.txt
+
+[wif_uncompressed] address 1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm  at test-disk @ byte 1048581
+[wif_compressed] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH  at test-disk @ byte 2097152
+[der] VERIFIED key, address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH  at test-disk @ byte 3145774
+[key record] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH  at test-disk @ byte 3145728
+[bip39] 12-word phrase at test-disk @ byte 33554403
+[electrum_wallet] 1 hits, 1 distinct
+[blockchain_backup] 2 hits, 2 distinct
+    -> DECRYPTED with 'hunter2'
+    [blockchain.info key] address 1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm / 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH
+[blockchain_name] 1 hits: test-disk x1
+[bci_address_url] 1 hits
+[bitcoin_uri] 1 hits
+```
+
+`walletscan-report/` then contains:
+
+- `report.txt` the full report, with no secrets in it, safe to share for help
+- `secrets.txt` every private key, seed phrase and decrypted wallet with its address and location on disk
+- `summary.json` counts per category and every address found
+
+Raw hits are TSV, one per line: byte offset, hit type and the match with surrounding context (hex for binary records, escaped text otherwise).
+
+```
+3145728	bdb_key	64	b2dbee8652a0737035b83ed312491e3f1fffd7338c94d22076eda6fed5824be7…
+```
+
+## What it finds
+
+| | |
+|---|---|
+| **Bitcoin Core** | `wallet.dat` key, ckey, mkey, defaultkey, pool and address book records. Unencrypted DER private keys are checked against their public key. Encrypted wallets are tried against the passwords and decrypted if one matches. `dumpwallet` exports. |
+| **Electrum** | 1.x and 2.x+ wallet files (seed version, master keys, keystores, encrypted `BIE1` files). Encrypted 1.x seeds are tried against the passwords. |
+| **blockchain.info** | Wallet JSON, `sharedKey`/`guid`, `.aes.json` backups. Encrypted backups are tried against the passwords and their keys are listed with addresses. |
+| **Other wallets** | MultiBit `.wallet` and key export files, Armory wallets, `bitcoin.conf` RPC passwords. |
+| **Private keys** | WIF (compressed and uncompressed), Casascius mini keys, BIP38 encrypted keys and xprvs, all checksum validated, in ASCII and UTF-16 (Windows apps and browser memory). |
+| **Seed phrases** | Runs of BIP39 or old Electrum words. Reported if they pass the BIP39 checksum, are an Electrum 2+ seed or a 12 word old Electrum seed. Add other lists with `-w`. |
+| **Your patterns** | Anything in a `-p` pattern file, see below. |
+
+## Patterns
+
+Pattern files add your own search strings. Each line is a name, a tab and the text to find (`\xNN` escapes for raw bytes). Every pattern is searched for in ASCII and UTF-16 (reported as `<name>_u16`). Lines starting with `#` are ignored.
+
+```
+exchange	mtgox
+exchange	Mt.Gox
+my_address	1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm
+```
+
+Adding patterns costs very little: the scanner matches all of them in a single pass. `walletscan-analyze` lists every pattern hit with context and pulls out any checksum valid Bitcoin addresses and blockchain.info wallet IDs it finds around them.
+
+These are included in [`patterns/`](patterns):
+
+- `footprint.txt` block explorer and web wallet URLs, `bitcoin:` URIs, exchanges, wallet software, vanitygen output. Answers "where did my coins go?" when the keys are gone.
+- `web-wallet.txt` web wallet structures in RAM, for memory dumps and carved hibernation files.
+- `hiberfil.txt` Windows hibernation file remnants, use with `-P` and `carve-hiberfil`.
+
+## Extras
+
+Two helpers in [`extras/`](extras) for data a raw scan can't read.
+
+### unpack-archives
+
+Keys inside a zip, an encrypted 7z or a backup tarball are compressed, so they're invisible to a raw scan. `unpack-archives` walks a folder (e.g. a disk image mounted read-only), unpacks every archive and document recursively into one blob and keeps an index so hits can be traced back to the file they came from.
+
+```
+$ unpack-archives -p hunter2 old-laptop
+Done: 3 archives, 5.5 KiB read, 39.9 KiB unpacked to unpacked/blob.bin, 0 still locked (see notes.txt)
+
+$ walletscan -o unpacked.tsv unpacked/blob.bin
+Done: scanned 39.9 KiB in 0s, 2 hits
+
+$ cut -f1,2 unpacked.tsv
+128	wif_compressed
+0	seed_words_12
+
+$ unpack-archives -l 128
+old-laptop/Documents/backup.zip :: keys/paper-wallet.txt	(byte 13 of 66)
+
+$ unpack-archives -l 0
+old-laptop/Desktop/seed.7z :: seed.txt	(byte 0 of 94)
+```
+
+Handles zip, rar, 7z, tar, gz, bz2, xz, Office/OpenDocument files and PDF streams. rar and 7z need `7z` or `unar`.
+
+### carve-hiberfil
+
+Windows XP to 7 compress RAM into `hiberfil.sys` when hibernating. Old hibernation files leave thousands of compressed blocks of RAM in free space, which can include a wallet that was open (and decrypted) in a browser at the time. `carve-hiberfil` decompresses them so they can be scanned.
+
+```
+$ walletscan -P -p patterns/hiberfil.txt -o hiberfil.tsv test-disk.img
+Done: scanned 48.0 MiB in 0s, 1 hits
+
+$ carve-hiberfil -o ram.bin test-disk.img hiberfil.tsv
+Done: 1 blocks decompressed, 0 unusable, 4.0 KiB of RAM written to ram.bin
+
+$ walletscan -p patterns/web-wallet.txt -p patterns/footprint.txt -o ram.tsv ram.bin
+Done: scanned 4.0 KiB in 0s, 2 hits
+```
+
+On a real disk expect thousands of blocks and hundreds of MiB of RAM. Some "blocks" are the signature appearing inside a program, they fail to decompress and are counted as unusable. Windows 8 and later use a different hibernation format that isn't supported.
+
+## Tips
+
+- **Image failing disks first.** Don't hammer a dying disk with scans, copy it once with [`ddrescue`](https://www.gnu.org/software/ddrescue/) and scan the image.
+- **Scan the whole disk**, not a partition. Old partitions, unpartitioned space and other operating systems' swap all hold data.
+- **Use `-j 1` for spinning disks and external drives.** Parallel reads make spinning disks seek constantly, and some USB/Thunderbolt enclosures don't cope well with many outstanding reads. On SSDs and local images the default of one thread per CPU is fastest.
+- **Virtual disk images** (qcow2, vmdk, vdi) can be exposed read-only on Linux with `qemu-nbd --read-only --connect /dev/nbd0 disk.qcow2`. To skip the unallocated parts of a sparse image, pass its allocated ranges with `-r`:
+
+  ```shell
+  qemu-img map --output=json disk.qcow2 | jq -r '.[] | select(.data) | "\(.start) \(.start + .length)"' > ranges
+  walletscan -r ranges -o hits.tsv /dev/nbd0
+  ```
+
+- **On macOS** use the raw device for speed (`/dev/rdisk4` rather than `/dev/disk4`) and `diskutil list` to find it.
+- **Look up the addresses.** If `walletscan-analyze` lists addresses but no keys, check them on a block explorer. Their history shows whether they still hold anything and where the coins went: other wallets you control, or exchange deposit addresses.
+
+## Security
+
+`secrets.txt` holds private keys. Keep it on an encrypted disk, delete it when you're done and move any coins you find to a new wallet. Never paste keys into a website.
+
+Only scan disks you own or have permission to examine.
+
+## Installation
+
+### macOS / Linux
+
+```shell
+git clone https://github.com/lukechilds/walletscan.git
+cd walletscan
+make
+make test
+sudo make install
+```
+
+The scanner needs a C compiler and nothing else. `walletscan-analyze` and the extras need Python 3 and `pycryptodome` (`pip install pycryptodome`). Installed pattern files live in `/usr/local/share/walletscan/patterns`.
+
+### Docker
+
+```shell
+docker build -t walletscan .
+docker run --rm -v "$PWD:/out" --device /dev/sdb:/dev/sdb:r walletscan -o /out/sdb.tsv /dev/sdb
+docker run --rm -v "$PWD:/out" --entrypoint walletscan-analyze walletscan -o /out/report /out/sdb.tsv
+```
+
+### Windows
+
+```
+¯\_(ツ)_/¯
+```
+
+## Credits
+
+The BIP39 word list is from [bitcoin/bips](https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt) and the old Electrum word list from [Electrum](https://github.com/spesmilo/electrum).
+
+## License
+
+MIT © Luke Childs

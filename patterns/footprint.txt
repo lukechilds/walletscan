@@ -1,0 +1,52 @@
+# Where Bitcoin was used: block explorer and web wallet URLs, payment URIs,
+# exchanges, wallet software and forums. Addresses and blockchain.info wallet
+# IDs found near these hits are listed by walletscan-analyze.
+#
+# Format: name<TAB>literal (\xNN escapes allowed). UTF-16LE variants are added
+# automatically as <name>_u16.
+bci_wallet_url	blockchain.info/wallet/
+bci_wallet_url	blockchain.info/en/wallet
+bci_wallet_url	blockchain.com/wallet
+bci_wallet_url	login.blockchain.com
+bci_address_url	blockchain.info/address/
+bci_tx_url	blockchain.info/tx/
+explorer_url	blockexplorer.com/address/
+explorer_url	blockexplorer.com/tx/
+explorer_url	blockchair.com/bitcoin/address/
+explorer_url	mempool.space/address/
+explorer_url	blockstream.info/address/
+explorer_url	live.blockcypher.com/btc/address/
+bci_backup	.aes.json
+bci_backup	Wallet Backup
+bci_identifier	wallet identifier
+bci_identifier	Wallet Identifier
+bci_identifier	Wallet ID
+bci_local	payload_checksum
+bci_local	MyWallet
+bitcoin_uri	bitcoin:1
+bitcoin_uri	bitcoin:3
+bitcoin_uri	bitcoin:bc1
+exchange	mtgox
+exchange	MtGox
+exchange	Mt.Gox
+exchange	localbitcoins
+exchange	coinbase.com
+exchange	bitstamp
+exchange	btc-e.com
+exchange	bitfinex
+exchange	kraken.com
+exchange	cryptsy
+exchange	bitinstant
+exchange	intersango
+exchange	campbx
+exchange	tradehill
+client	Bitcoin-Qt
+client	bitcoin-qt
+client	bitcoind
+client	electrum.org
+client	multibit.org
+client	bitcoin.org
+client	bitcoinarmory
+forum	bitcointalk.org
+vanitygen	Privkey: 
+vanitygen	Pattern: 

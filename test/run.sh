@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+#
+# End-to-end test: plant known (worthless) test keys in a random disk image,
+# scan it, analyse the hits and check everything was found and decrypted.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+failures=0
+expect() {
+  local file=$1 text=$2
+  if grep -qF -- "$text" "$tmp/$file"; then
+    echo "ok    $text"
+  else
+    echo "FAIL  $text (not in $file)"
+    failures=$((failures + 1))
+  fi
+}
+
+python3 test/make-image.py "$tmp/disk.img" "$tmp/archives"
+
+# Full scan with the footprint patterns, two threads.
+./walletscan -q -j 2 -p patterns/footprint.txt -o "$tmp/disk.tsv" "$tmp/disk.img"
+./walletscan-analyze -o "$tmp/report" -p wrong -p hunter2 "$tmp/disk.tsv" >/dev/null
+expect report/report.txt "[wif_uncompressed] address 1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm"
+expect disk.tsv "wif_compressed_u16	KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn"
+expect report/report.txt "[wif_compressed] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH"
+expect report/report.txt "[der] VERIFIED key, address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH"
+expect report/report.txt "[key record] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH"
+expect report/report.txt "[bip39] 12-word phrase at disk @ byte 33554403"
+expect report/report.txt "[electrum_wallet]"
+expect report/report.txt "-> DECRYPTED with 'hunter2'"
+expect report/report.txt "[blockchain.info key] address 1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm"
+expect report/report.txt "1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm  (disk)"
+expect report/report.txt "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4  (disk)"
+expect report/report.txt "[bci_address_url]"
+expect report/secrets.txt "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+expect report/secrets.txt "der_privkey	KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn"
+
+# Single thread, a byte range, and patterns only (no built-in detectors).
+echo "1048576 2097152" >"$tmp/ranges"
+./walletscan -q -j 1 -r "$tmp/ranges" -o "$tmp/range.tsv" "$tmp/disk.img"
+expect range.tsv "wif_uncompressed	5HpHagT65TZzG1PH3CSu63k8DbpvD8s5ip4nEB3kEsreAnchuDf"
+if grep -q wif_compressed "$tmp/range.tsv"; then
+  echo "FAIL  -r scanned outside its range"; failures=$((failures + 1))
+fi
+
+# Hibernation file remnants.
+./walletscan -q -P -p patterns/hiberfil.txt -o "$tmp/hiberfil.tsv" "$tmp/disk.img"
+extras/carve-hiberfil -o "$tmp/ram.bin" "$tmp/disk.img" "$tmp/hiberfil.tsv" >"$tmp/carve.log"
+expect carve.log "1 blocks decompressed"
+./walletscan -q -P -p patterns/web-wallet.txt -o "$tmp/ram.tsv" "$tmp/ram.bin"
+expect ram.tsv '{"sharedKey":"55555555-6666-7777-8888-999999999999"}'
+
+# Keys inside archives.
+extras/unpack-archives -o "$tmp/unpacked" "$tmp/archives" >/dev/null
+./walletscan -q -o "$tmp/unpacked.tsv" "$tmp/unpacked/blob.bin"
+expect unpacked.tsv "wif_compressed	KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn"
+offset=$(awk -F'\t' '$2 == "wif_compressed" {print $1; exit}' "$tmp/unpacked.tsv")
+extras/unpack-archives -o "$tmp/unpacked" -l "${offset:-0}" >"$tmp/lookup.txt" || true
+expect lookup.txt "backup.zip :: keys/paper-wallet.txt"
+
+if [ "$failures" -gt 0 ]; then
+  echo "$failures checks failed"
+  exit 1
+fi
+echo "All checks passed"
