@@ -13,6 +13,7 @@ import getopt
 import hashlib
 import hmac
 import json
+import multiprocessing
 import os
 import re
 import sys
@@ -782,6 +783,41 @@ def openssl_decrypt(data, pw):
     return body if len(body) >= 16 and printable(body[:64]) else None
 
 
+def crack_blob(data, before, passwords):
+    """(password, plaintext) for the first password that opens an encrypted blob, or None."""
+    m = re.search(rb'"pbkdf2_iterations"\s*:\s*(\d+)', before)
+    iterations = [int(m.group(1))] if m else ([5000] if b'"payload"' in before[-24:] else []) + [10, 1]
+    for pw in passwords:
+        if data.startswith(b"Salted__"):
+            plain = openssl_decrypt(data, pw)
+        elif data.startswith(b"BIE1"):
+            plain = electrum_bie1(data, pw)
+        else:
+            plain = blockchain_decrypt(data, pw, iterations)
+        if plain:
+            return pw, plain
+    return None
+
+
+_crack_work = None   # (blobs, passwords) for the forked workers
+
+
+def _crack_one(i):
+    blobs, passwords = _crack_work
+    return crack_blob(*blobs[i], passwords)
+
+
+def crack_all(blobs, passwords):
+    """crack_blob for each (data, before), on every CPU when there's enough to do."""
+    global _crack_work
+    if len(blobs) * len(passwords) < 5000 or (os.cpu_count() or 1) < 2 or \
+            "fork" not in multiprocessing.get_all_start_methods():
+        return [crack_blob(data, before, passwords) for data, before in blobs]
+    _crack_work = (blobs, passwords)
+    with multiprocessing.get_context("fork").Pool() as pool:
+        return pool.map(_crack_one, range(len(blobs)), chunksize=64)
+
+
 def analyse_encrypted(hits, rep, passwords):
     rep.section("Encrypted backups (blockchain.info, Electrum 2.8+ files, MultiBit / OpenSSL)")
     blobs = collections.OrderedDict()
@@ -799,44 +835,34 @@ def analyse_encrypted(hits, rep, passwords):
         if len(data) >= 32:
             blobs.setdefault(data, (h, raw[:pos]))
     counts = collections.Counter()
-    for data, (h, before) in blobs.items():
-        for pw in passwords:
-            if data.startswith(b"Salted__"):
-                plain = openssl_decrypt(data, pw)
-                if plain:
-                    counts["openssl"] += 1
-                    text = plain.decode("latin-1")
-                    rep.add(f"[openssl/MultiBit backup] at {where(h)}")
-                    rep.add(f"    -> DECRYPTED with {pw!r}")
-                    rep.secret(f"openssl_decrypted\t{text!r}\tpassword={pw!r}\t{where(h)}")
-                    for w, addr in wif_keys(text):
-                        rep.add(f"    [backup key] address {addr}")
-                        rep.secret(f"openssl_key\t{w}\t{addr}\t{where(h)}")
-                    break
-                continue
-            if data.startswith(b"BIE1"):
-                text = electrum_bie1(data, pw)
-                if text:
-                    counts["electrum"] += 1
-                    rep.add(f"[Electrum 2.8+ encrypted wallet] at {where(h)}")
-                    rep.add(f"    -> DECRYPTED with {pw!r}")
-                    electrum_wallet_json(text, pw, h, rep, passwords)
-                    break
-                continue
-            m = re.search(rb'"pbkdf2_iterations"\s*:\s*(\d+)', before)
-            iterations = [int(m.group(1))] if m else ([5000] if b'"payload"' in before[-24:] else []) + [10, 1]
-            plain = blockchain_decrypt(data, pw, iterations)
-            if plain:
-                counts["blockchain"] += 1
-                rep.add(f"[blockchain.info wallet backup] at {where(h)}")
-                rep.add(f"    -> DECRYPTED with {pw!r}")
-                rep.secret(f"blockchain_backup_decrypted\t{plain.decode('latin-1')!r}\tpassword={pw!r}\t{where(h)}")
-                try:
-                    wallet = json.loads(plain.decode("latin-1"))
-                except ValueError:
-                    wallet = {}
-                blockchain_keys(wallet, h, rep, passwords)
-                break
+    for (data, (h, before)), opened in zip(blobs.items(), crack_all([(d, b) for d, (_, b) in blobs.items()], passwords)):
+        if not opened:
+            continue
+        pw, plain = opened
+        if data.startswith(b"Salted__"):
+            counts["openssl"] += 1
+            text = plain.decode("latin-1")
+            rep.add(f"[openssl/MultiBit backup] at {where(h)}")
+            rep.add(f"    -> DECRYPTED with {pw!r}")
+            rep.secret(f"openssl_decrypted\t{text!r}\tpassword={pw!r}\t{where(h)}")
+            for w, addr in wif_keys(text):
+                rep.add(f"    [backup key] address {addr}")
+                rep.secret(f"openssl_key\t{w}\t{addr}\t{where(h)}")
+        elif data.startswith(b"BIE1"):
+            counts["electrum"] += 1
+            rep.add(f"[Electrum 2.8+ encrypted wallet] at {where(h)}")
+            rep.add(f"    -> DECRYPTED with {pw!r}")
+            electrum_wallet_json(plain, pw, h, rep, passwords)
+        else:
+            counts["blockchain"] += 1
+            rep.add(f"[blockchain.info wallet backup] at {where(h)}")
+            rep.add(f"    -> DECRYPTED with {pw!r}")
+            rep.secret(f"blockchain_backup_decrypted\t{plain.decode('latin-1')!r}\tpassword={pw!r}\t{where(h)}")
+            try:
+                wallet = json.loads(plain.decode("latin-1"))
+            except ValueError:
+                wallet = {}
+            blockchain_keys(wallet, h, rep, passwords)
     rep.add(f"{len(blobs)} distinct encrypted-looking blobs tried against {len(passwords)} passwords"
             + (", none opened" if not counts else ""))
     rep.summary["encrypted_blobs"] = len(blobs)
