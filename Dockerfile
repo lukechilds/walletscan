@@ -1,4 +1,4 @@
-FROM debian:bookworm-slim AS build
+FROM debian:trixie-slim AS build
 RUN apt-get update \
     && apt-get install -y --no-install-recommends gcc libc6-dev make \
     && rm -rf /var/lib/apt/lists/*
@@ -6,7 +6,7 @@ WORKDIR /src
 COPY . .
 RUN make walletscan
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 python3-pycryptodome 7zip unar \
     && rm -rf /var/lib/apt/lists/*
