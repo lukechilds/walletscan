@@ -598,12 +598,13 @@ static size_t sep_len(const uint8_t *buf, size_t i, size_t len)
     return j - i;
 }
 
-/* Runs of >= min_seed_words list words, with separators as above. */
-static void scan_seeds(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
+/* Runs of >= min_seed_words list words, with separators as above, in buf[from, to]. */
+static void scan_seed_span(const uint8_t *buf, size_t from, size_t to, size_t len, uint64_t base,
+                           uint64_t own_lo, uint64_t own_hi)
 {
     size_t wstart = 0, run_start = 0, run_end = 0, sep;
     int wlen = 0, count = 0;
-    for (size_t i = 0; i <= len; i++) {
+    for (size_t i = from; i <= to; i++) {
         uint8_t c = i < len ? buf[i] : 0;
         if (c >= 'a' && c <= 'z') {
             if (wlen == 0) wstart = i;
@@ -650,6 +651,39 @@ static void scan_seeds(const uint8_t *buf, size_t len, uint64_t base, uint64_t o
             }
         }
         count = 0;
+    }
+}
+
+/*
+ * A seed run is made only of a-z and separator chars and is at least
+ * seed_span_min bytes long, so it covers one of every seed_span_min'th byte.
+ * Only those are looked at; around each one that could be part of a run, the
+ * whole stretch of a-z and separator chars is scanned. The char either side
+ * of a stretch ends any run, so this finds exactly what scanning every byte
+ * does.
+ */
+static size_t seed_span_min;
+static uint8_t seed_char[256];
+
+static void seeds_init(void)
+{
+    size_t shortest = WORD_MAX;
+    for (size_t h = 0; h < WSET_SIZE; h++)
+        if (wset[h][0] && strlen(wset[h]) < shortest) shortest = strlen(wset[h]);
+    seed_span_min = (size_t)min_seed_words * shortest + (size_t)(min_seed_words - 1);
+    for (int c = 0; c < 256; c++) seed_char[c] = (c >= 'a' && c <= 'z') || sep_char((uint8_t)c);
+}
+
+static void scan_seeds(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
+{
+    size_t step = seed_span_min;
+    for (size_t p = step - 1; p < len; ) {
+        if (!seed_char[buf[p]]) { p += step; continue; }
+        size_t s = p, e = p + 1;
+        while (s > 0 && seed_char[buf[s - 1]]) s--;
+        while (e < len && seed_char[buf[e]]) e++;
+        if (e - s >= step) scan_seed_span(buf, s, e, len, base, own_lo, own_hi);
+        p = e + step;
     }
 }
 
@@ -808,6 +842,7 @@ int main(int argc, char **argv)
     add_words(wordlist_bip39_english, "built-in BIP39 list");
     add_words(wordlist_electrum_old, "built-in old Electrum list");
     for (int i = 0; i < nword_files; i++) load_words(word_files[i]);
+    seeds_init();
     if (!patterns_only) {
         nsigs = sizeof(builtin_sigs) / sizeof(builtin_sigs[0]);
         sigs = malloc(sizeof(builtin_sigs));
