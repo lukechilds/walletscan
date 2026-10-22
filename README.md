@@ -158,7 +158,7 @@ The test disk is a 64 MiB ext4 file system with one of each wallet and key type 
 | BIP38 encrypted private key | ✅ | ❌ | ❌ | ✅ |
 | BIP32 extended private key (xprv) | ✅ | ❌ | ❌ | ✅ |
 | **Still found after the files are deleted** | 🟡 15 of 16 | ✅ all 3 | ✅ all 1 | ❌ 0 of 11 |
-| **Time to search a 3.5 GiB disk** | 1.3 s | 6.8 s | 0.6 s | 210.2 s (its files) |
+| **Time to search a 3.5 GiB disk** | 0.2 s | 7.4 s | 0.6 s | 225.6 s (its files) |
 
 - pywallet reads the bytes after each `key` record, but Berkeley DB stores a record's value before its key, so it gets each key from the next record and misses the last one on every page. When every encrypted key decrypts it also drops the unencrypted keys it found, so it's shown with its best result from runs with and without passwords.
 - walletfinder finds wallet files for BTCRecover to crack, so it reports encrypted wallets without opening them and skips unencrypted Bitcoin Core wallets. It only reads files, so deleted files and raw disks are invisible to it. It checks a seed's checksum over the whole run of words, so the 12 word seed after "keep safe" fails.
@@ -168,12 +168,12 @@ Speed is measured on the [Ubuntu 24.04 cloud image](https://cloud-images.ubuntu.
 
 | Tool | Reads | Time | Speed | Memory |
 |---|---|---|---|---|
-| walletscan | raw disk, 3.5 GiB | 1.3 s | 2,695 MiB/s | 514 MiB |
-| pywallet `--recover` | raw disk, 3.5 GiB | 6.8 s | 531 MiB/s | 18 MiB |
+| walletscan | raw disk, 3.5 GiB | 0.2 s | 17,067 MiB/s | 67 MiB |
+| pywallet `--recover` | raw disk, 3.5 GiB | 7.4 s | 486 MiB/s | 18 MiB |
 | keyhunter | raw disk, 3.5 GiB | 0.6 s | 5,781 MiB/s | 28 MiB |
-| walletfinder | 71,478 files, 1.5 GiB | 210.2 s | 8 MiB/s | 447 MiB |
+| walletfinder | 71,478 files, 1.5 GiB | 225.6 s | 7 MiB/s | 450 MiB |
 
-keyhunter is fastest because it searches for one byte string, the start of an uncompressed Bitcoin Core key. pywallet searches for three. walletscan checks every byte for 41 wallet signatures, base58 keys in ASCII and UTF-16, long base64 runs (encrypted backups with no markers) and runs of seed words. `walletscan-analyze` took 0.1 s on the hits. On a real disk the drive is the limit: a hard drive reads at 100-200 MiB/s.
+keyhunter searches for one byte string, the start of an uncompressed Bitcoin Core key, and pywallet for three. walletscan looks for 41 wallet signatures 16 bytes at a time with SIMD instructions. For base58 keys (ASCII and UTF-16), long base64 runs (encrypted backups with no markers) and runs of seed words it only needs to look at every 22nd, 200th and 47th byte, because anything shorter can't be a key, a backup or a seed. It also skips the holes in sparse disk images. `walletscan-analyze` took 0.1 s on the hits. On a real disk the drive is the limit: one walletscan thread keeps up with drives up to about 1.5 GiB/s, and a hard drive reads at 100-200 MiB/s.
 
 Run `bench/run.sh` to reproduce this. It needs Docker, takes about 15 minutes and downloads the tools at the commits tested and the 600 MB Ubuntu image.
 
