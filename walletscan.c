@@ -37,7 +37,7 @@
 #include "wordlists.h"
 
 #define VERSION  "0.1.0"
-#define CHUNK    (32u << 20)   /* bytes each work item owns */
+#define CHUNK    (4u << 20)    /* bytes each work item owns */
 #define PRE      (1u << 10)    /* look-behind so runs crossing a chunk start are seen whole */
 #define OVERLAP  (16u << 10)   /* look-ahead so hits near a chunk end are complete */
 #define PROGRESS_SECS 15
