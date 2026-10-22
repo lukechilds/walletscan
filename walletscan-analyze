@@ -445,6 +445,22 @@ def bip39_valid(words):
     return format(sha256(ent)[0], "08b")[:cs] == bits[-cs:]
 
 
+# BIP39 words that are also English function words: a real seed has few, a sentence has many
+FUNCTION_WORDS = set("""about above across again all almost alone already also always among another any around
+because before below between can during either else enough few have into just like more much must myself neither
+never now off often once one only other over own please rather same since still such that then there they this
+under until upon very what when where will you""".split())
+
+
+def plausible_seed(words):
+    """False for windows that pass the checksum by chance: repeated words ("pause pause ...",
+    dictionary lines "air float / air force / ...") or English sentences. A real seed
+    trips either rule about once in 2,000, so these still go to secrets.txt."""
+    if collections.Counter(words).most_common(1)[0][1] >= 3:
+        return False
+    return sum(w in FUNCTION_WORDS for w in words) < max(4, len(words) // 3)
+
+
 def electrum2_version(words):
     s = unicodedata.normalize("NFKD", " ".join(words)).lower()
     v = hmac.new(b"Seed version", s.encode(), hashlib.sha512).hexdigest()
@@ -472,21 +488,26 @@ def word_orders(payload):
 
 def analyse_seeds(hits, rep):
     rep.section("Seed phrases (BIP39 / Electrum 2+ / old Electrum)")
-    seen, counts = set(), collections.Counter()
+    seen, counts, chance = set(), collections.Counter(), 0
     for h in hits:
         if not h.type.startswith("seed_words_"):
             continue
         for words in word_orders(h.payload):
             if len(words) <= 48:      # longer runs are word lists or text, not seeds
-                check_seed_windows(words, h, seen, counts, rep)
+                chance += check_seed_windows(words, h, seen, counts, rep)
     longruns = sum(1 for h in hits if h.type.startswith("seed_words_") and len(re.findall(r"[a-z]+", h.payload)) > 13)
     rep.add(f"({longruns} longer word runs were ordinary English text or word lists; only checksum-valid "
             "windows or exact 12-word old-Electrum runs are reported)")
+    if chance:
+        rep.add(f"({chance} checksum-valid windows were repeated words or English sentences, which pass by chance; "
+                "listed in secrets.txt as *_unlikely)")
     rep.summary["seeds"] = dict(counts)
 
 
 def check_seed_windows(words, h, seen, counts, rep):
+    """Report every checksum-valid window of a word run. Returns how many were set aside as chance passes."""
     covered = set()   # words already part of a longer seed: its sub-windows pass by chance
+    chance = 0
     for size in (24, 21, 18, 15, 13, 12):
         for i in range(0, len(words) - size + 1):
             w = words[i:i + size]
@@ -501,12 +522,18 @@ def check_seed_windows(words, h, seen, counts, rep):
             elif (size == 12 and len(words) <= 13 and all(x in OLD_SET for x in w)
                   and len(set(w)) >= 8):   # e.g. PostScript "pop pop pop ..." is not a seed
                 kind = "old-electrum-candidate"
+            if kind and not kind.startswith("old-") and not plausible_seed(w):
+                seen.add(key)
+                chance += 1
+                rep.secret(f"seed_{kind}_unlikely\t{key}\t\t{where(h)}")
+                continue
             if kind:
                 seen.add(key)
                 covered |= set(range(i, i + size))
                 counts[kind] += 1
                 rep.add(f"[{kind}] {size}-word phrase at {where(h)}")
                 rep.secret(f"seed_{kind}\t{key}\t\t{where(h)}")
+    return chance
 
 
 WALLET_TEXT = {

@@ -127,8 +127,7 @@ def main():
     plant(2 << 20, (wa.wif(K, True) + "\n").encode("utf-16-le"))
     plant(3 << 20, b"\x03key\x21" + PUB_C + b"\x00" * 8 + der_compressed(K))
     # A seed phrase straddling the boundary between two scan chunks.
-    plant(CHUNK - 30, b" abandon abandon abandon abandon abandon abandon abandon abandon"
-                      b" abandon abandon abandon about\n")
+    plant(CHUNK - 30, b" jelly better achieve collect unaware mountain thought cargo oxygen act hood bridge\n")
     plant(5 << 20, b'{"seed_version": 11, "use_encryption": false, "wallet_type": "standard"}')
     plant(6 << 20, blockchain_backup("hunter2"))
     plant(7 << 20, b'<a href="https://blockchain.info/address/' + wa.address(PUB_U).encode() + b'">'
@@ -145,6 +144,9 @@ def main():
                                 "seed_version": 13, "use_encryption": True}, indent=4).encode())
     plant(13 << 20, electrum28_file({"keystore": {"seed": SEED3, "type": "bip32", "xprv": XPRV},
                                      "seed_version": 18, "wallet_type": "standard"}, "hunter6"))
+    # Word runs that pass the BIP39 checksum by chance and must not be reported (seen on real disks).
+    plant(14 << 20, b"\n" + b"pause\r\n" * 19)
+    plant(15 << 20, b"\nMake sure you only ask someone you trust, because that person will have access\n")
     page = b'{"sharedKey":"55555555-6666-7777-8888-999999999999"}'.ljust(4096, b" ")
     plant(40 << 20, xpress_block(page))
 

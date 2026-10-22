@@ -9,6 +9,15 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 failures=0
+expect_not() {
+  local file=$1 text=$2
+  if grep -qF -- "$text" "$tmp/$file"; then
+    echo "FAIL  $text (in $file)"
+    failures=$((failures + 1))
+  else
+    echo "ok    not: $text"
+  fi
+}
 expect() {
   local file=$1 text=$2
   if grep -qF -- "$text" "$tmp/$file"; then
@@ -36,11 +45,15 @@ expect report/report.txt "[blockchain.info key] address 1EHNa6Q4Jz2uvNExL497mE43
 expect report/report.txt "1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm  (disk)"
 expect report/report.txt "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4  (disk)"
 expect report/report.txt "[bci_address_url]"
-expect report/secrets.txt "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+expect report/secrets.txt "jelly better achieve collect unaware mountain thought cargo oxygen act hood bridge"
 expect report/secrets.txt "der_privkey	KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn"
 expect report/report.txt "-> DECRYPTED with 'hunter3'"
 expect report/report.txt "[blockchain.info key] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH"
 expect report/report.txt "[backup key] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH"
+expect_not report/report.txt "at disk @ byte 14680065"
+expect_not report/report.txt "at disk @ byte 15728646"
+expect report/report.txt "checksum-valid windows were repeated words or English sentences"
+expect report/secrets.txt "seed_bip39_unlikely	pause pause pause"
 expect report/secrets.txt "legal winner thank year wave sausage worth useful legal winner thank yellow"
 expect report/report.txt "[zprv] extended private key at disk @ byte 11534342"
 expect report/report.txt "-> Electrum xprv DECRYPTED with 'hunter5'"

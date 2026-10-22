@@ -70,10 +70,10 @@ This is the test disk from [`test/make-image.py`](test/make-image.py): 48 MiB of
 
 ```
 $ walletscan -p patterns/footprint.txt -o test-disk.tsv test-disk.img
-Done: scanned 48.0 MiB in 0s, 24 hits
+Done: scanned 48.0 MiB in 0s, 26 hits
 
 $ walletscan-analyze -P passwords.txt test-disk.tsv
-24 hits analysed, 24 secrets written to walletscan-report/secrets.txt
+26 hits analysed, 26 secrets written to walletscan-report/secrets.txt
 Full report: walletscan-report/report.txt
 
 [wif_uncompressed] address 1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm  at test-disk @ byte 1048581
