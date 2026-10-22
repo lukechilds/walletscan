@@ -350,7 +350,10 @@ static void scan_sigs_scalar(const uint8_t *buf, size_t from, size_t len, uint64
  */
 #define TEDDY_LEN 4
 static uint8_t teddy_lo[TEDDY_LEN][16], teddy_hi[TEDDY_LEN][16];
-static int teddy_ok;   /* the CPU can do it: 1 for 16 bytes at a time, 2 for 32 (AVX2) */
+
+/* 0: plain C, 1: 16 bytes at a time (NEON, SSSE3), 2: 32 bytes at a time (AVX2). WALLETSCAN_NO_SIMD=1
+   forces 0; the tests check both find the same hits. */
+static int simd;
 
 /* Rough share of each byte value on a disk, to keep buckets from matching common bytes. */
 static double byte_weight(unsigned b)
@@ -388,8 +391,7 @@ static void teddy_add(uint8_t lo[TEDDY_LEN][16], uint8_t hi[TEDDY_LEN][16], cons
 
 static void teddy_init(void)
 {
-    int level = simd_available();
-    if (!level || getenv("WALLETSCAN_NO_SIMD")) return;   /* the tests compare both */
+    if (!simd) return;
     /* Signatures with the same first byte share a bucket (sig_check looks them all up
        anyway). Each group goes where it adds the fewest false matches. */
     for (unsigned first = 0; first < 256; first++) {
@@ -407,7 +409,6 @@ static void teddy_init(void)
         }
         for (size_t j = 0; j < nby_first[first]; j++) teddy_add(teddy_lo, teddy_hi, &sigs[by_first[first][j]], 1 << best);
     }
-    teddy_ok = level;
 }
 
 /* Check the candidate positions (non-zero bytes of m) of the 16 starting at buf[i]. */
@@ -421,6 +422,7 @@ static void teddy_hits(const uint8_t m[16], const uint8_t *buf, size_t len, size
 #if defined(__aarch64__)
 #include <arm_neon.h>
 
+#define SIMD_FN
 static int simd_available(void) { return 1; }
 
 static inline uint8x16_t teddy_step(const uint8_t *p, const uint8x16_t lo[TEDDY_LEN], const uint8x16_t hi[TEDDY_LEN])
@@ -453,6 +455,7 @@ static size_t scan_sigs_simd(const uint8_t *buf, size_t len, uint64_t base, uint
 #elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 
+#define SIMD_FN __attribute__((target("ssse3")))
 static int simd_available(void) { return __builtin_cpu_supports("avx2") ? 2 : __builtin_cpu_supports("ssse3"); }
 
 __attribute__((target("avx2")))
@@ -508,10 +511,11 @@ static size_t scan_sigs_ssse3(const uint8_t *buf, size_t len, uint64_t base, uin
 
 static size_t scan_sigs_simd(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
 {
-    return teddy_ok == 2 ? scan_sigs_avx2(buf, len, base, own_lo, own_hi) : scan_sigs_ssse3(buf, len, base, own_lo, own_hi);
+    return simd == 2 ? scan_sigs_avx2(buf, len, base, own_lo, own_hi) : scan_sigs_ssse3(buf, len, base, own_lo, own_hi);
 }
 
 #else
+#define SIMD_FN
 static int simd_available(void) { return 0; }
 static size_t scan_sigs_simd(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
 {
@@ -522,19 +526,25 @@ static size_t scan_sigs_simd(const uint8_t *buf, size_t len, uint64_t base, uint
 
 static void scan_sigs(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
 {
-    size_t done = teddy_ok ? scan_sigs_simd(buf, len, base, own_lo, own_hi) : 0;
+    size_t done = simd ? scan_sigs_simd(buf, len, base, own_lo, own_hi) : 0;
     scan_sigs_scalar(buf, done, len, base, own_lo, own_hi);
 }
 
 /* ---- base58 ------------------------------------------------------------ */
 
 static int8_t b58v[256];
+static uint8_t b58_lo[16], b58_hi[16];   /* c is base58 if b58_lo[c & 15] & b58_hi[c >> 4] */
 
 static void b58_init(void)
 {
     static const char a[] = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
     memset(b58v, -1, sizeof(b58v));
-    for (int i = 0; i < 58; i++) b58v[(uint8_t)a[i]] = (int8_t)i;
+    for (int i = 0; i < 58; i++) {
+        uint8_t c = (uint8_t)a[i];
+        b58v[c] = (int8_t)i;
+        b58_lo[c & 15] |= 1 << (c >> 4);
+    }
+    for (int h = 0; h < 8; h++) b58_hi[h] = 1 << h;
 }
 
 /* Decode s[0..n) into exactly outlen big-endian bytes; 0 on overflow. */
@@ -611,15 +621,98 @@ static int b58_wanted(size_t n)
     return n == 22 || n == 26 || n == 30 || n == 51 || n == 52 || n == 58 || n == 111;
 }
 
+/* The ASCII run through buf[p], reported if it's a secret's length; returns where it ends. */
+static size_t b58_ascii_run(const uint8_t *buf, size_t len, size_t p, uint64_t base, uint64_t own_lo, uint64_t own_hi)
+{
+    size_t s = p, e = p + 1;
+    while (s > 0 && b58v[buf[s - 1]] >= 0) s--;
+    while (e < len && b58v[buf[e]] >= 0) e++;
+    if (b58_wanted(e - s)) b58_run_end((const char *)buf + s, (int)(e - s), base + s, own_lo, own_hi, 0);
+    return e;
+}
+
+/*
+ * ASCII runs with SIMD: a 64-bit mask says which of 64 bytes are base58, and
+ * ANDing it with itself shifted (and with the next block's mask, for runs
+ * that carry on into it) says where B58_MIN of them in a row start. Most
+ * blocks have none; probing (below) costs a mispredicted branch whenever it
+ * lands on a base58 byte, which on real disks is often.
+ */
+#if defined(__aarch64__)
+#define B58_SIMD 1
+static inline uint64_t b58_mask64(const uint8_t *p)
+{
+    static const uint8_t bitv[16] = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
+    const uint8x16_t lo = vld1q_u8(b58_lo), hi = vld1q_u8(b58_hi), low = vdupq_n_u8(15), bits = vld1q_u8(bitv);
+    uint8x16_t c[4];
+    for (int q = 0; q < 4; q++) {
+        uint8x16_t v = vld1q_u8(p + 16 * q);
+        uint8x16_t t = vandq_u8(vqtbl1q_u8(lo, vandq_u8(v, low)), vqtbl1q_u8(hi, vshrq_n_u8(v, 4)));
+        c[q] = vandq_u8(vtstq_u8(t, t), bits);
+    }
+    uint8x16_t m = vpaddq_u8(vpaddq_u8(c[0], c[1]), vpaddq_u8(c[2], c[3]));
+    return vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(m, m)), 0);
+}
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#define B58_SIMD 1
+SIMD_FN static inline uint64_t b58_mask64(const uint8_t *p)
+{
+    const __m128i lo = _mm_loadu_si128((const __m128i *)b58_lo), hi = _mm_loadu_si128((const __m128i *)b58_hi);
+    const __m128i low = _mm_set1_epi8(15), zero = _mm_setzero_si128();
+    uint64_t m = 0;
+    for (int q = 0; q < 4; q++) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(p + 16 * q));
+        __m128i t = _mm_and_si128(_mm_shuffle_epi8(lo, _mm_and_si128(v, low)),
+                                  _mm_shuffle_epi8(hi, _mm_and_si128(_mm_srli_epi16(v, 4), low)));
+        m |= (uint64_t)(~_mm_movemask_epi8(_mm_cmpeq_epi8(t, zero)) & 0xffff) << (16 * q);
+    }
+    return m;
+}
+#endif
+
+#ifdef B58_SIMD
+
+/* The mask for buf[i, i + 64) where fewer than 64 bytes are left (zero past the end). */
+static uint64_t b58_mask_tail(const uint8_t *buf, size_t i, size_t len)
+{
+    uint64_t m = 0;
+    for (size_t k = i; k < len && k < i + 64; k++) m |= (uint64_t)(b58v[buf[k]] >= 0) << (k - i);
+    return m;
+}
+
+SIMD_FN static void scan_b58_ascii_simd(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
+{
+    size_t done = 0;   /* runs before here are reported */
+    uint64_t m = len >= 64 ? b58_mask64(buf) : b58_mask_tail(buf, 0, len);
+    for (size_t i = 0; i < len; i += 64) {
+        uint64_t n = i + 128 <= len ? b58_mask64(buf + i + 64) : b58_mask_tail(buf, i + 64, len);
+        if (m) {
+            unsigned __int128 v = (unsigned __int128)n << 64 | m;
+            unsigned __int128 a = v & v >> 1, b = a & a >> 2, c = b & b >> 4, d = c & c >> 8;
+            uint64_t starts = (uint64_t)(d & b >> 16 & a >> 20);   /* bit k: buf[i + k] starts 22 in a row */
+            while (starts) {
+                if (done > i) starts &= done - i >= 64 ? 0 : ~0ULL << (done - i);
+                if (!starts) break;
+                done = b58_ascii_run(buf, len, i + (size_t)__builtin_ctzll(starts), base, own_lo, own_hi) + 1;
+            }
+        }
+        m = n;
+    }
+}
+#endif
+
 static void scan_b58(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
 {
-    for (size_t p = B58_MIN - 1; p < len; ) {
-        if (b58v[buf[p]] < 0) { p += B58_MIN; continue; }
-        size_t s = p, e = p + 1;
-        while (s > 0 && b58v[buf[s - 1]] >= 0) s--;
-        while (e < len && b58v[buf[e]] >= 0) e++;
-        if (b58_wanted(e - s)) b58_run_end((const char *)buf + s, (int)(e - s), base + s, own_lo, own_hi, 0);
-        p = e + B58_MIN;
+#ifdef B58_SIMD
+    if (simd) {
+        scan_b58_ascii_simd(buf, len, base, own_lo, own_hi);
+    } else
+#endif
+    {
+        for (size_t p = B58_MIN - 1; p < len; ) {
+            if (b58v[buf[p]] < 0) { p += B58_MIN; continue; }
+            p = b58_ascii_run(buf, len, p, base, own_lo, own_hi) + B58_MIN;
+        }
     }
     for (size_t align = 0; align < 2; align++) {
         for (size_t p = align + 2 * (B58_MIN - 1); p + 1 < len; ) {
@@ -1124,6 +1217,7 @@ int main(int argc, char **argv)
         return 2;
     }
 
+    simd = getenv("WALLETSCAN_NO_SIMD") ? 0 : simd_available();
     b58_init();
     b64_init();
     add_words(wordlist_bip39_english, "built-in BIP39 list");
