@@ -63,12 +63,25 @@ static int min_seed_words = 12;
 
 /* ---- output ------------------------------------------------------------ */
 
+/* Each thread collects its hits and writes them out when it finishes a chunk. */
+static _Thread_local char *obuf;
+static _Thread_local size_t olen, ocap;
+
+static void out_flush(void)
+{
+    if (!olen) return;
+    pthread_mutex_lock(&out_lock);
+    fwrite(obuf, 1, olen, out);
+    fflush(out);   /* never lose finished chunks' hits if the disk goes away */
+    pthread_mutex_unlock(&out_lock);
+    olen = 0;
+}
+
 static void emit(uint64_t off, const char *type, const char *payload)
 {
-    pthread_mutex_lock(&out_lock);
-    fprintf(out, "%llu\t%s\t%s\n", (unsigned long long)off, type, payload);
-    fflush(out);   /* hits are rare: never lose any if the disk goes away */
-    pthread_mutex_unlock(&out_lock);
+    size_t need = 24 + strlen(type) + strlen(payload);
+    if (olen + need > ocap) obuf = realloc(obuf, ocap = (olen + need) * 2);
+    olen += sprintf(obuf + olen, "%llu\t%s\t%s\n", (unsigned long long)off, type, payload);
     atomic_fetch_add(&nhits, 1);
 }
 
@@ -91,10 +104,13 @@ static char *textdump(const uint8_t *buf, size_t a, size_t b)
     char *s = malloc((b - a) * 4 + 1), *p = s;
     for (size_t i = a; i < b; i++) {
         uint8_t c = buf[i];
-        if (c >= 0x20 && c < 0x7f && c != '\\')
+        if (c >= 0x20 && c < 0x7f && c != '\\') {
             *p++ = (char)c;
-        else
-            p += sprintf(p, "\\x%02x", c);
+        } else {
+            static const char hx[] = "0123456789abcdef";
+            p[0] = '\\'; p[1] = 'x'; p[2] = hx[c >> 4]; p[3] = hx[c & 15];
+            p += 4;
+        }
     }
     *p = 0;
     return s;
@@ -914,9 +930,12 @@ static void *worker(void *arg)
             scan_b64(buf, got, it->lo, it->own_lo, it->own_hi, it->end);
             scan_seeds(buf, got, it->lo, it->own_lo, it->own_hi);
         }
+        out_flush();
         atomic_fetch_add(&bytes_done, it->own_hi - it->own_lo);
     }
+    out_flush();
     free(buf);
+    free(obuf);
     atomic_fetch_add(&workers_done, 1);
     return NULL;
 }
