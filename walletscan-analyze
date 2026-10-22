@@ -682,13 +682,18 @@ def blockchain_decrypt(data, pw, iterations):
     used 10 or 1 iterations, or 1 iteration with AES-OFB."""
     iv, ct = data[:16], data[16:]
     looks_right = lambda p: p[:1] == b"{" and printable(p[:16])
+    xor16 = lambda a, b: (int.from_bytes(a, "big") ^ int.from_bytes(b, "big")).to_bytes(16, "big")
     for n in iterations:
         key = hashlib.pbkdf2_hmac("sha1", pw.encode(), iv, n, 32)
-        if len(ct) >= 16 and looks_right(AES.new(key, AES.MODE_CBC, iv).decrypt(ct[:16])):
+        # Most tries are wrong: check the first block (CBC: D(c0) ^ iv, OFB: E(iv) ^ c0) before the rest.
+        ecb = AES.new(key, AES.MODE_ECB) if len(ct) >= 16 else None
+        if ecb and looks_right(xor16(ecb.decrypt(ct[:16]), iv)):
             plain = AES.new(key, AES.MODE_CBC, iv).decrypt(ct[:len(ct) // 16 * 16])
             pad = plain[-1]
             return plain[:-pad] if 0 < pad <= 16 else plain
         if n == 1:
+            if ecb and not looks_right(xor16(ecb.encrypt(iv), ct[:16])):
+                continue
             plain = AES.new(key, AES.MODE_OFB, iv).decrypt(ct)
             if looks_right(plain):
                 body = plain.rstrip(b"\0")
