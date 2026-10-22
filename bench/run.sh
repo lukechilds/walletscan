@@ -92,7 +92,6 @@ speed() {
     o=/w/speed/$n
     run tools sh -c "rm -rf $o && mkdir -p $o"
     warm() { run tools sh -c 'cat /w/ubuntu/disk.raw > /dev/null'; }
-    warm; run tools sh -c "$TIME $o/walletscan-j1 /w/walletscan/walletscan -q -j 1 -o /tmp/hits.tsv /w/ubuntu/disk.raw"
     warm; run tools sh -c "$TIME $o/walletscan /w/walletscan/walletscan -q -o $o/hits.tsv /w/ubuntu/disk.raw"
     run tools sh -c "$TIME $o/walletscan-analyze /w/walletscan/walletscan-analyze -o /tmp/r $o/hits.tsv > /dev/null"
     warm; run py2 sh -c "mkdir /tmp/o && printf '%s\n\n' \"I don't want to put a password on the recovered wallet and I know what can be the consequences.\" \

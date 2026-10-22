@@ -223,7 +223,6 @@ def speed():
     gib = lambda n: f"{n / 2**30:.1f} GiB"
     rows = [
         ("walletscan", "walletscan", f"raw disk, {gib(disk)}", disk),
-        ("walletscan `-j 1`", "walletscan-j1", f"raw disk, {gib(disk)}", disk),
         ("pywallet `--recover`", "pywallet", f"raw disk, {gib(disk)}", disk),
         ("keyhunter", "keyhunter", f"raw disk, {gib(disk)}", disk),
         ("walletfinder", "walletfinder", f"{files:,} files, {gib(nbytes)}", nbytes),

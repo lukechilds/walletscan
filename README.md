@@ -169,7 +169,6 @@ Speed is measured on the [Ubuntu 24.04 cloud image](https://cloud-images.ubuntu.
 | Tool | Reads | Time | Speed | Memory |
 |---|---|---|---|---|
 | walletscan | raw disk, 3.5 GiB | 1.3 s | 2,695 MiB/s | 514 MiB |
-| walletscan `-j 1` | raw disk, 3.5 GiB | 14.3 s | 251 MiB/s | 34 MiB |
 | pywallet `--recover` | raw disk, 3.5 GiB | 6.8 s | 531 MiB/s | 18 MiB |
 | keyhunter | raw disk, 3.5 GiB | 0.6 s | 5,781 MiB/s | 28 MiB |
 | walletfinder | 71,478 files, 1.5 GiB | 210.2 s | 8 MiB/s | 447 MiB |
