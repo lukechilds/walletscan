@@ -1056,21 +1056,19 @@ static uint64_t input_size(int fd)
 }
 
 /*
- * Whether the input is, or is a file on, a spinning disk (Linux only; the
- * kernel's guess, which also says yes for most virtual disks). Threads reading
- * different parts of it at once make it seek, and one thread keeps up with any
- * spinning disk.
+ * Whether the input is a spinning disk (Linux only; the kernel's guess, which
+ * also says yes for most virtual disks). Threads reading different parts of it
+ * at once make it seek, and one thread keeps up with any spinning disk.
  */
 static int is_rotational(int fd)
 {
 #ifdef __linux__
     struct stat st;
-    if (fstat(fd, &st) < 0 || !(S_ISBLK(st.st_mode) || S_ISREG(st.st_mode))) return 0;
-    dev_t dev = S_ISBLK(st.st_mode) ? st.st_rdev : st.st_dev;
+    if (fstat(fd, &st) < 0 || !S_ISBLK(st.st_mode)) return 0;
     char path[96];
     for (int part = 0; part < 2; part++) {   /* a partition's flag is on its disk */
-        snprintf(path, sizeof(path), "/sys/dev/block/%u:%u/%squeue/rotational", major(dev), minor(dev),
-                 part ? "../" : "");
+        snprintf(path, sizeof(path), "/sys/dev/block/%u:%u/%squeue/rotational", major(st.st_rdev),
+                 minor(st.st_rdev), part ? "../" : "");
         FILE *f = fopen(path, "r");
         if (!f) continue;
         int c = fgetc(f);
