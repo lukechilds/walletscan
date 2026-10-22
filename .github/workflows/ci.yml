@@ -19,6 +19,20 @@ jobs:
       - run: make CFLAGS="-O2 -Wall -Wextra -Werror"
       - run: make test
 
+  # The SIMD code reads 16-64 bytes at a time: check it never reads past a buffer (x86 runners have AVX2).
+  sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pycryptodome
+      - run: make CFLAGS="-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
+      - run: make test
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+
   docker:
     runs-on: ubuntu-latest
     steps:
