@@ -336,7 +336,7 @@ def analyse_bdb(hits, rep, passwords):
         elif h.type == "bdb_mkey":
             _, raw = ctx(h)
             # CMasterKey: vchCryptedKey(48) vchSalt(8) nDerivationMethod(0) nDeriveIterations
-            for m in re.finditer(rb"\x30(.{48})\x08(.{8})\x00\x00\x00\x00(.{4})\x00", raw, re.S):
+            for m in re.finditer(rb"(?=\x30(.{48})\x08(.{8})\x00\x00\x00\x00(.{4})\x00)", raw, re.S):
                 it = int.from_bytes(m.group(3), "little")
                 if 1000 <= it <= 10_000_000:
                     mkeys.setdefault((m.group(1), m.group(2), it), h)
@@ -386,7 +386,8 @@ def decrypt_ckeys(hits, master, rep):
         if pt is None:
             continue
         iv = sha256d(pb)[:16]
-        for m in re.finditer(rb"\x30(.{48})", raw, re.S):
+        # lookahead: a stray 0x30 just before the real value mustn't swallow it
+        for m in re.finditer(rb"(?=\x30(.{48}))", raw, re.S):
             plain = AES.new(master, AES.MODE_CBC, iv).decrypt(m.group(1))
             k = int.from_bytes(plain[:32], "big")
             if plain[32:] == b"\x10" * 16 and 0 < k < N and pubkey(k) == pt:
@@ -654,8 +655,19 @@ def main():
     with open(os.path.join(out_dir, "summary.json"), "w") as f:
         json.dump(rep.summary, f, indent=2)
 
-    found = [l for l in rep.lines if (l.startswith("[") and not l.startswith("[casascius"))
+    # a wallet.dat has hundreds of key records, so types seen more than 5 times are counted
+    shown = [l for l in rep.lines if (l.startswith("[") and not l.startswith("[casascius"))
              or l.lstrip().startswith(("-> DECRYPTED", "-> Electrum seed DECRYPTED", "[ckey decrypted]", "[blockchain.info key]"))]
+    tag = lambda l: l.lstrip().split("]")[0] + "]" if l.lstrip().startswith("[") else l
+    counts = collections.Counter(map(tag, shown))
+    found, counted = [], set()
+    for l in shown:
+        t = tag(l)
+        if counts[t] <= 5:
+            found.append(l)
+        elif t not in counted:
+            counted.add(t)
+            found.append(f"{l[:len(l) - len(l.lstrip())]}{t} x{counts[t]}, listed in the report")
     print(f"{len(hits)} hits analysed, {len(rep.secrets)} secrets written to {secrets_path}")
     print(f"Full report: {os.path.join(out_dir, 'report.txt')}")
     if found:
