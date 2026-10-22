@@ -108,11 +108,58 @@ Raw hits are TSV, one per line: byte offset, hit type and the match with surroun
 |---|---|
 | **Bitcoin Core** | `wallet.dat` key, ckey, mkey, defaultkey, pool and address book records. Unencrypted DER private keys are checked against their public key. Encrypted wallets are tried against the passwords and decrypted if one matches. `dumpwallet` exports. |
 | **Electrum** | 1.x and 2.x+ wallet files (seed version, master keys, keystores, encrypted `BIE1` files). Encrypted 1.x seeds are tried against the passwords. |
-| **blockchain.info** | Wallet JSON, `sharedKey`/`guid`, `.aes.json` backups. Encrypted backups are tried against the passwords and their keys are listed with addresses. |
-| **Other wallets** | MultiBit `.wallet` and key export files, Armory wallets, `bitcoin.conf` RPC passwords. |
+| **blockchain.info** | Wallet JSON, `sharedKey`/`guid`, JSON (`"payload"`) backups. Encrypted backups are tried against the passwords and their keys are listed with addresses. |
+| **Other wallets** | MultiBit `.wallet` files and unencrypted key exports, Armory wallets, `bitcoin.conf` RPC passwords. |
 | **Private keys** | WIF (compressed and uncompressed), Casascius mini keys, BIP38 encrypted keys and xprvs, all checksum validated, in ASCII and UTF-16 (Windows apps and browser memory). |
 | **Seed phrases** | Runs of BIP39 or old Electrum words. Reported if they pass the BIP39 checksum, are an Electrum 2+ seed or a 12 word old Electrum seed. Add other lists with `-w`. |
 | **Your patterns** | Anything in a `-p` pattern file, see below. |
+
+## Comparison
+
+walletscan compared with the most popular open source tools for finding lost Bitcoin wallets: [pywallet](https://github.com/jackjack-jj/pywallet) `--recover`, [keyhunter](https://github.com/pierce403/keyhunter) and [BTCRecover](https://github.com/3rdIteration/btcrecover)'s `walletfinder.py`.
+
+The test disk is a 64 MiB ext4 file system with one of each wallet and key type on it: real wallets from BTCRecover's test suite, two Bitcoin Core wallets with 100 keys each made with pywallet, and generated keys and seeds. Every tool is given the passwords. Then all the files are deleted and the tools run again. walletfinder only reads files, so it gets the files themselves.
+
+✓ the key, seed or decrypted wallet is in the output, ◐ found but not opened, ✗ missed.
+
+| Test file | walletscan | pywallet | keyhunter | walletfinder |
+|---|---|---|---|---|
+| Bitcoin Core wallet, unencrypted, uncompressed keys (2010) | ✓ 100/100 | ✓ 94/100 | ✓ 100/100 | ✗ |
+| Bitcoin Core wallet, unencrypted, compressed keys (2012) | ✓ 100/100 | ✓ 92/100 | ✗ | ✗ |
+| Bitcoin Core wallet, encrypted | ✓ 201 keys | ✓ 201 keys | ✗ | ◐ |
+| Electrum 1.x wallet | ✓ | ✗ | ✗ | ◐ |
+| Electrum 2.7 wallet | ◐ | ✗ | ✗ | ◐ |
+| Electrum 4 wallet | ◐ | ✗ | ✗ | ✓ |
+| blockchain.info wallet backup (2012) | ✗ | ✗ | ✗ | ◐ |
+| blockchain.info wallet backup, with second password | ✗ | ✗ | ✗ | ◐ |
+| MultiBit private key backup | ✗ | ✗ | ✗ | ◐ |
+| BIP39 seed (12 words) in a text file | ✓ | ✗ | ✗ | ✗ |
+| BIP39 seed (24 words) as a numbered list | ✗ | ✗ | ✗ | ✓ |
+| WIF private key | ✓ | ✗ | ✗ | ✓ |
+| WIF private key in a UTF-16 text file | ✓ | ✗ | ✗ | ✗ |
+| WIF private key inside a zip file | ✓ | ✗ | ✗ | ✗ |
+| BIP38 encrypted private key | ✓ | ✗ | ✗ | ✓ |
+| BIP32 extended private key (xprv) | ✓ | ✗ | ✗ | ✓ |
+| **Still found after the files are deleted** | ◐ 11 of 12 | ✓ all 3 | ✓ all 1 | ✗ 0 of 11 |
+| **Time to search a 3.5 GiB disk** | 1.3 s (14 s with `-j 1`) | 7.1 s | 0.6 s | 208.1 s (its files) |
+
+- pywallet reads the bytes after each `key` record, but Berkeley DB stores a record's value before its key, so it gets each key from the next record and misses the last one on every page. When every encrypted key decrypts it also drops the unencrypted keys it found, so it's shown with its best result from runs with and without passwords.
+- walletfinder finds wallet files for BTCRecover to crack, so it reports encrypted wallets without opening them and skips unencrypted Bitcoin Core wallets. It only reads files, so deleted files and raw disks are invisible to it. It checks a seed's checksum over the whole run of words, so the 12 word seed after "keep safe" fails.
+- walletscan reads the zip with `extras/unpack-archives`, which needs the files, so the zip is the one thing it loses when they're deleted.
+
+Speed is measured on the [Ubuntu 24.04 cloud image](https://cloud-images.ubuntu.com/releases/noble/release/) as a 3.5 GiB raw disk, read from the page cache in Docker on an M4 Max with 16 cores. walletfinder gets the image's files instead. Median of 3 runs:
+
+| Tool | Reads | Time | Speed | Memory |
+|---|---|---|---|---|
+| walletscan | raw disk, 3.5 GiB | 1.3 s | 2,695 MiB/s | 514 MiB |
+| walletscan `-j 1` | raw disk, 3.5 GiB | 14.2 s | 252 MiB/s | 34 MiB |
+| pywallet `--recover` | raw disk, 3.5 GiB | 7.1 s | 504 MiB/s | 18 MiB |
+| keyhunter | raw disk, 3.5 GiB | 0.6 s | 6,075 MiB/s | 28 MiB |
+| walletfinder | 71,478 files, 1.5 GiB | 208.1 s | 8 MiB/s | 451 MiB |
+
+keyhunter is fastest because it searches for one byte string, the start of an uncompressed Bitcoin Core key. pywallet searches for three. walletscan checks every byte for 39 wallet signatures, base58 keys in ASCII and UTF-16 and runs of seed words. `walletscan-analyze` took 0.1 s on the hits. On a real disk the drive is the limit: a hard drive reads at 100-200 MiB/s.
+
+Run `bench/run.sh` to reproduce this. It needs Docker, takes about 15 minutes and downloads the tools at the commits tested and the 600 MB Ubuntu image.
 
 ## Patterns
 
