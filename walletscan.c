@@ -63,7 +63,8 @@ static int min_seed_words = 12;
 
 /* ---- output ------------------------------------------------------------ */
 
-/* Each thread collects its hits and writes them out when it finishes a chunk. */
+/* Each thread collects its hits and writes them out when it finishes a chunk (or has OUT_MAX bytes of them). */
+#define OUT_MAX (1u << 20)
 static _Thread_local char *obuf;
 static _Thread_local size_t olen, ocap;
 
@@ -83,6 +84,7 @@ static void emit(uint64_t off, const char *type, const char *payload)
     if (olen + need > ocap) obuf = realloc(obuf, ocap = (olen + need) * 2);
     olen += sprintf(obuf + olen, "%llu\t%s\t%s\n", (unsigned long long)off, type, payload);
     atomic_fetch_add(&nhits, 1);
+    if (olen > OUT_MAX) out_flush();
 }
 
 /* Hex dump of buf[a, b). Caller frees. */
