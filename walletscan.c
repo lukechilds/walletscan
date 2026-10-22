@@ -371,7 +371,6 @@ static const char *b58_classify(const char *s, int n)
 static void b58_run_end(const char *run, int n, uint64_t off, uint64_t own_lo, uint64_t own_hi, int u16)
 {
     if (off < own_lo || off >= own_hi) return;
-    if (n != 22 && n != 26 && n != 30 && n != 51 && n != 52 && n != 58 && n != 111) return;
     const char *t = b58_classify(run, n);
     if (!t) return;
     char name[48], pl[160];
@@ -380,35 +379,43 @@ static void b58_run_end(const char *run, int n, uint64_t off, uint64_t own_lo, u
     emit(off, name, pl);
 }
 
-/* ASCII: runs of base58 chars. UTF-16LE: runs of (base58 char, 0x00) pairs. */
+/*
+ * ASCII: runs of base58 chars. UTF-16LE: runs of (base58 char, 0x00) pairs.
+ *
+ * The shortest secret is B58_MIN chars, so any run worth looking at covers one
+ * of every B58_MIN'th byte (pair for UTF-16). Only those are looked at and
+ * runs are grown out from there.
+ */
+#define B58_MIN 22
+
+static int b58_wanted(size_t n)
+{
+    return n == 22 || n == 26 || n == 30 || n == 51 || n == 52 || n == 58 || n == 111;
+}
+
 static void scan_b58(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
 {
-    char run[128];
-    int n = 0;
-    size_t start = 0;
-    for (size_t i = 0; i <= len; i++) {
-        int ok = i < len && b58v[buf[i]] >= 0;
-        if (ok) {
-            if (n == 0) start = i;
-            if (n < (int)sizeof(run)) run[n] = (char)buf[i];
-            n++;
-        } else if (n) {
-            if (n <= (int)sizeof(run)) b58_run_end(run, n, base + start, own_lo, own_hi, 0);
-            n = 0;
-        }
+    for (size_t p = B58_MIN - 1; p < len; ) {
+        if (b58v[buf[p]] < 0) { p += B58_MIN; continue; }
+        size_t s = p, e = p + 1;
+        while (s > 0 && b58v[buf[s - 1]] >= 0) s--;
+        while (e < len && b58v[buf[e]] >= 0) e++;
+        if (b58_wanted(e - s)) b58_run_end((const char *)buf + s, (int)(e - s), base + s, own_lo, own_hi, 0);
+        p = e + B58_MIN;
     }
-    for (int align = 0; align < 2; align++) {
-        n = 0;
-        for (size_t i = align; i < len + 2; i += 2) {   /* last step flushes */
-            int ok = i + 1 < len && buf[i + 1] == 0 && b58v[buf[i]] >= 0;
-            if (ok) {
-                if (n == 0) start = i;
-                if (n < (int)sizeof(run)) run[n] = (char)buf[i];
-                n++;
-            } else if (n) {
-                if (n <= (int)sizeof(run)) b58_run_end(run, n, base + start, own_lo, own_hi, 1);
-                n = 0;
+    for (size_t align = 0; align < 2; align++) {
+        for (size_t p = align + 2 * (B58_MIN - 1); p + 1 < len; ) {
+            if (buf[p + 1] != 0 || b58v[buf[p]] < 0) { p += 2 * B58_MIN; continue; }
+            size_t s = p, e = p + 2;
+            while (s >= 2 && buf[s - 1] == 0 && b58v[buf[s - 2]] >= 0) s -= 2;
+            while (e + 1 < len && buf[e + 1] == 0 && b58v[buf[e]] >= 0) e += 2;
+            size_t n = (e - s) / 2;
+            if (b58_wanted(n)) {
+                char run[128];
+                for (size_t k = 0; k < n; k++) run[k] = (char)buf[s + 2 * k];
+                b58_run_end(run, (int)n, base + s, own_lo, own_hi, 1);
             }
+            p = e + 2 * B58_MIN;
         }
     }
 }
