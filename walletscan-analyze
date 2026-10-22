@@ -8,6 +8,7 @@ wallet records must parse. Anything encrypted is tried against the passwords
 given with -p / -P.
 """
 import base64
+import codecs
 import collections
 import getopt
 import hashlib
@@ -247,11 +248,14 @@ def ctx(h):
     """(match position, raw bytes) for signature hits."""
     pos, data = h.payload.split("\t", 1)
     if re.fullmatch(r"[0-9a-f]*", data) and len(data) % 2 == 0:
-        raw = bytes.fromhex(data)
-    else:
-        raw = re.sub(rb"\\x([0-9a-f]{2})", lambda m: bytes([int(m.group(1), 16)]),
-                     data.encode("latin-1"))
-    return int(pos), raw
+        return int(pos), bytes.fromhex(data)
+    b = data.encode("latin-1")
+    if b"\\" not in b.replace(b"\\x", b""):   # only \xNN escapes, as walletscan writes them: decode in C
+        try:
+            return int(pos), codecs.escape_decode(b)[0]
+        except ValueError:
+            pass
+    return int(pos), re.sub(rb"\\x([0-9a-f]{2})", lambda m: bytes([int(m.group(1), 16)]), b)
 
 
 def where(h):
@@ -799,23 +803,29 @@ def crack_blob(data, before, passwords):
     return None
 
 
-_crack_work = None   # (blobs, passwords) for the forked workers
+_fork_work = None   # (fn, items) for fork_map's workers, which inherit it
 
 
-def _crack_one(i):
-    blobs, passwords = _crack_work
-    return crack_blob(*blobs[i], passwords)
+def _fork_call(i):
+    fn, items = _fork_work
+    return fn(items[i])
+
+
+def fork_map(fn, items, chunksize=1):
+    """[fn(x) for x in items], spread over every CPU in forked processes."""
+    global _fork_work
+    if len(items) < 2 or (os.cpu_count() or 1) < 2 or "fork" not in multiprocessing.get_all_start_methods():
+        return [fn(x) for x in items]
+    _fork_work = (fn, items)
+    with multiprocessing.get_context("fork").Pool() as pool:
+        return pool.map(_fork_call, range(len(items)), chunksize=chunksize)
 
 
 def crack_all(blobs, passwords):
     """crack_blob for each (data, before), on every CPU when there's enough to do."""
-    global _crack_work
-    if len(blobs) * len(passwords) < 5000 or (os.cpu_count() or 1) < 2 or \
-            "fork" not in multiprocessing.get_all_start_methods():
+    if len(blobs) * len(passwords) < 5000:
         return [crack_blob(data, before, passwords) for data, before in blobs]
-    _crack_work = (blobs, passwords)
-    with multiprocessing.get_context("fork").Pool() as pool:
-        return pool.map(_crack_one, range(len(blobs)), chunksize=64)
+    return fork_map(lambda b: crack_blob(*b, passwords), blobs, chunksize=64)
 
 
 def analyse_encrypted(hits, rep, passwords):
@@ -901,9 +911,8 @@ BUILTIN_TYPES = ("der_", "bdb_", "bitcoin_dumpwallet", "wallet_dat_name", "elect
                  "seed_key_", "wif_", "casascius", "bip38", "seed_words", "base64_blob", "openssl_salted") + EXT_KEYS
 
 
-def analyse_footprint(hits, rep):
-    """Addresses, blockchain.info wallet IDs and -p pattern hits: where coins may have gone."""
-    rep.section("Footprint (addresses, blockchain.info wallet IDs, pattern hits)")
+def addresses_and_guids(hits):
+    """Checksum-valid addresses, and GUIDs near "blockchain", in the hits' context: {value: {source}}."""
     addrs, guids = collections.defaultdict(set), collections.defaultdict(set)
     for h in hits:
         if h.type.startswith(NO_CONTEXT_TYPES):
@@ -919,6 +928,19 @@ def analyse_footprint(hits, rep):
         if "blockchain" in text.lower():
             for g in GUID_RX.findall(text.lower()):
                 guids[g].add(h.source)
+    return addrs, guids
+
+
+def analyse_footprint(hits, rep):
+    """Addresses, blockchain.info wallet IDs and -p pattern hits: where coins may have gone."""
+    rep.section("Footprint (addresses, blockchain.info wallet IDs, pattern hits)")
+    addrs, guids = collections.defaultdict(set), collections.defaultdict(set)
+    n = max(5000, len(hits) // (4 * (os.cpu_count() or 1)))
+    for part_addrs, part_guids in fork_map(addresses_and_guids, [hits[i:i + n] for i in range(0, len(hits), n)]):
+        for a, sources in part_addrs.items():
+            addrs[a] |= sources
+        for g, sources in part_guids.items():
+            guids[g] |= sources
     rep.add(f"{len(addrs)} checksum-valid addresses seen in hit context:")
     for a, sources in sorted(addrs.items()):
         rep.add(f"    {a}  ({', '.join(sorted(sources))})")
