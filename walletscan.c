@@ -16,6 +16,7 @@
  *   - user patterns from -p files.
  */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -61,6 +62,30 @@ static atomic_uint_fast64_t nhits;
 static atomic_int read_failed;   /* any read error: stop and exit non-zero */
 static atomic_int workers_done;
 static int min_seed_words = 12;
+
+/*
+ * pread that also works on raw devices (macOS /dev/rdisk*), which only read
+ * whole sectors: if an unaligned read is refused, read the 4 KiB-aligned span
+ * around it and copy out the part asked for.
+ */
+static ssize_t read_at(uint8_t *dst, size_t n, uint64_t off)
+{
+    ssize_t r = pread(in_fd, dst, n, (off_t)off);
+    if (r >= 0 || errno != EINVAL) return r;
+    uint64_t a = off & ~4095ull, b = (off + n + 4095) & ~4095ull;
+    uint8_t *tmp = malloc(b - a);
+    if (!tmp) return -1;
+    r = pread(in_fd, tmp, b - a, (off_t)a);
+    if (r > (ssize_t)(off - a)) {
+        size_t got = (size_t)r - (off - a);
+        memcpy(dst, tmp + (off - a), got < n ? got : n);
+        r = (ssize_t)(got < n ? got : n);
+    } else if (r >= 0) {
+        r = 0;
+    }
+    free(tmp);
+    return r;
+}
 
 /* ---- output ------------------------------------------------------------ */
 
@@ -767,7 +792,7 @@ static size_t read_run_tail(uint64_t off, uint64_t end, uint8_t *dst, size_t cap
     while (n < cap && off + n < end) {
         size_t want = cap - n < 65536 ? cap - n : 65536;
         if (want > end - off - n) want = end - off - n;
-        ssize_t r = pread(in_fd, dst + n, want, (off_t)(off + n));
+        ssize_t r = read_at(dst + n, want, off + n);
         if (r <= 0) break;
         for (ssize_t k = 0; k < r; k++)
             if (!b64ok[dst[n + k]] && dst[n + k] != '=' && dst[n + k] != '\\') return n + k;
@@ -1013,7 +1038,7 @@ static void *worker(void *arg)
         work_t *it = &work[w];
         size_t want = it->hi - it->lo, got = 0;
         while (got < want) {
-            ssize_t r = pread(in_fd, buf + got, want - got, (off_t)(it->lo + got));
+            ssize_t r = read_at(buf + got, want - got, it->lo + got);
             if (r <= 0) {
                 fprintf(stderr, "Error: read failed at byte %llu, stopping\n", (unsigned long long)(it->lo + got));
                 atomic_store(&read_failed, 1);
@@ -1236,6 +1261,23 @@ int main(int argc, char **argv)
 
     in_fd = open(input, O_RDONLY);
     if (in_fd < 0) { perror(input); return 1; }
+#ifdef __APPLE__
+    /* macOS reads /dev/diskN through its buffer cache, slowly, and very slowly from several threads
+       at once; /dev/rdiskN is the same disk without it. */
+    struct stat dst;
+    if (!strncmp(input, "/dev/disk", 9) && fstat(in_fd, &dst) == 0 && S_ISBLK(dst.st_mode)) {
+        char raw[256];
+        snprintf(raw, sizeof(raw), "/dev/r%s", input + 5);
+        int rfd = open(raw, O_RDONLY);
+        if (rfd >= 0) {
+            close(in_fd);
+            in_fd = rfd;
+            if (!quiet) fprintf(stderr, "Reading %s through %s, which is faster\n", input, raw);
+        } else if (!threads_set) {
+            nthreads = 1;
+        }
+    }
+#endif
     if (!threads_set && nthreads > 1 && is_rotational(in_fd)) {
         nthreads = 1;
         if (!quiet) fprintf(stderr, "Spinning disk: reading it front to back with one thread (-j to change)\n");

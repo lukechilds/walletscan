@@ -252,7 +252,7 @@ On a real disk expect thousands of blocks and hundreds of MiB of RAM. Some "bloc
   walletscan -r ranges -o hits.tsv /dev/nbd0
   ```
 
-- **On macOS** use the raw device for speed (`/dev/rdisk4` rather than `/dev/disk4`) and `diskutil list` to find it.
+- **On macOS** walletscan reads `/dev/disk4` through the raw device, `/dev/rdisk4`, which is much faster (macOS's buffered disk devices are slow, and slower still from several threads). `diskutil list` shows which disk is which.
 - **Look up the addresses.** If `walletscan-analyze` lists addresses but no keys, check them on a block explorer. Their history shows whether they still hold anything and where the coins went: other wallets you control, or exchange deposit addresses.
 
 ## Security
