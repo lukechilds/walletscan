@@ -159,22 +159,23 @@ The test disk is a 64 MiB ext4 file system with one of each wallet and key type 
 | BIP32 extended private key (xprv) | ✅ | ❌ | ❌ | ✅ |
 | **Found** | 16 of 16 | 3 of 16 | 1 of 16 | 11 of 16 |
 | **Found after the files are deleted** | 15 of 16 | 3 of 16 | 1 of 16 | 0 of 16 |
-| **Time to search a 3.5 GiB disk** | 0.1 s | 6.7 s | 0.6 s | 202.2 s (its files) |
+| **Time to search the 3.5 GiB Ubuntu disk** | 0.2 s | 6.8 s | 0.7 s | 215.7 s (1.5 GiB of files) |
+| **Speed** | 15,583 MiB/s | 529 MiB/s | 5,349 MiB/s | 7 MiB/s |
 
 - pywallet reads the bytes after each `key` record, but Berkeley DB stores a record's value before its key, so it gets each key from the next record and misses the last one on every page. When every encrypted key decrypts it also drops the unencrypted keys it found, so it's shown with its best result from runs with and without passwords.
 - walletfinder finds wallet files for BTCRecover to crack, so it reports encrypted wallets without opening them and skips unencrypted Bitcoin Core wallets. It only reads files, so deleted files and raw disks are invisible to it. It checks a seed's checksum over the whole run of words, so the 12 word seed after "keep safe" fails.
 - walletscan reads the zip with `extras/unpack-archives`, which needs the files, so the zip is the one thing it loses when they're deleted.
 
-Speed is measured on the [Ubuntu 24.04 cloud image](https://cloud-images.ubuntu.com/releases/noble/release/) as a 3.5 GiB raw disk, read from the page cache in Docker on an M4 Max with 16 cores. walletfinder gets the image's files instead. Median of 3 runs:
+Speed is measured on the [Ubuntu 24.04 cloud image](https://cloud-images.ubuntu.com/releases/noble/release/) as a 3.5 GiB raw disk, read from the page cache in Docker on an M4 Max with 16 cores. The disk is written out in full, with no sparse holes for walletscan to skip, so every tool that reads it reads all 3.5 GiB. walletfinder gets the image's files instead, which hold 1.5 GiB, so compare speeds rather than times. Median of 3 runs:
 
 | Tool | Reads | Time | Speed | Memory |
 |---|---|---|---|---|
-| walletscan | raw disk, 3.5 GiB | 0.1 s | 29,867 MiB/s | 67 MiB |
-| pywallet `--recover` | raw disk, 3.5 GiB | 6.7 s | 535 MiB/s | 18 MiB |
-| keyhunter | raw disk, 3.5 GiB | 0.6 s | 6,516 MiB/s | 28 MiB |
-| walletfinder | 71,478 files, 1.5 GiB | 202.2 s | 8 MiB/s | 449 MiB |
+| walletscan | raw disk, 3.5 GiB | 0.2 s | 15,583 MiB/s | 67 MiB |
+| pywallet `--recover` | raw disk, 3.5 GiB | 6.8 s | 529 MiB/s | 18 MiB |
+| keyhunter | raw disk, 3.5 GiB | 0.7 s | 5,349 MiB/s | 28 MiB |
+| walletfinder | 71,478 files, 1.5 GiB | 215.7 s | 7 MiB/s | 449 MiB |
 
-keyhunter searches for one byte string, the start of an uncompressed Bitcoin Core key, and pywallet for three. walletscan looks for 41 wallet signatures 16 bytes at a time with SIMD instructions, and for base58 keys 64 bytes at a time. For UTF-16 keys, long base64 runs (encrypted backups with no markers) and runs of seed words it only needs to look at every 44th, 200th and 47th byte, because anything shorter can't be a key, a backup or a seed. It also skips the holes in sparse disk images. `walletscan-analyze` took 0.1 s on the hits. On a real disk the drive is the limit: one walletscan thread keeps up with drives up to about 1.5 GiB/s, and a hard drive reads at 100-200 MiB/s.
+keyhunter searches for one byte string, the start of an uncompressed Bitcoin Core key, and pywallet for three. walletscan looks for 41 wallet signatures 16 bytes at a time with SIMD instructions, and for base58 keys 64 bytes at a time. For UTF-16 keys, long base64 runs (encrypted backups with no markers) and runs of seed words it only needs to look at every 44th, 200th and 47th byte, because anything shorter can't be a key, a backup or a seed. It also skips the holes in sparse disk images, though this one has none. `walletscan-analyze` took 0.1 s on the hits. On a real disk the drive is the limit: one walletscan thread keeps up with drives up to about 1.5 GiB/s, and a hard drive reads at 100-200 MiB/s.
 
 Run `bench/run.sh` to reproduce this. It needs Docker, takes about 15 minutes and downloads the tools at the commits tested and the 600 MB Ubuntu image. To check a change to walletscan, `bench/perf.sh [ref]` times it against another commit (main by default) on the Ubuntu disk, text, random bytes and `bench/make-fuzz.py`'s near misses, and checks both find exactly the same hits.
 

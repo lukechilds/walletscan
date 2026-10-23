@@ -77,12 +77,14 @@ detection() {
 }
 
 speed() {
+  # the disk is written out in full: walletscan skips the holes in sparse files and the other tools don't
   if ! run tools test -f /w/ubuntu/disk.raw; then
     echo "Downloading the Ubuntu 24.04 cloud image..."
     docker run --rm -v $VOL:/w walletscan-bench-tools sh -c "mkdir -p /w/ubuntu && cd /w/ubuntu \
       && curl -sSfLO $UBUNTU/SHA256SUMS && curl -sSfLO $UBUNTU/ubuntu-24.04-server-cloudimg-amd64.img \
       && grep ' \*ubuntu-24.04-server-cloudimg-amd64.img\$' SHA256SUMS | sha256sum -c \
-      && qemu-img convert -O raw ubuntu-24.04-server-cloudimg-amd64.img disk.raw \
+      && qemu-img convert -O raw ubuntu-24.04-server-cloudimg-amd64.img sparse.raw \
+      && cp --sparse=never sparse.raw disk.raw && rm sparse.raw \
       && 7z x -y -oparts disk.raw 0.img 3.img > /dev/null && mkdir -p fs/root fs/boot \
       && (7z x -y -ofs/root parts/0.img; 7z x -y -ofs/boot parts/3.img) > /dev/null 2>&1; rm -rf parts"
   fi
