@@ -175,7 +175,7 @@ Speed is measured on the [Ubuntu 24.04 cloud image](https://cloud-images.ubuntu.
 
 keyhunter searches for one byte string, the start of an uncompressed Bitcoin Core key, and pywallet for three. walletscan looks for 41 wallet signatures 16 bytes at a time with SIMD instructions, and for base58 keys 64 bytes at a time. For UTF-16 keys, long base64 runs (encrypted backups with no markers) and runs of seed words it only needs to look at every 44th, 200th and 47th byte, because anything shorter can't be a key, a backup or a seed. It also skips the holes in sparse disk images. `walletscan-analyze` took 0.1 s on the hits. On a real disk the drive is the limit: one walletscan thread keeps up with drives up to about 1.5 GiB/s, and a hard drive reads at 100-200 MiB/s.
 
-Run `bench/run.sh` to reproduce this. It needs Docker, takes about 15 minutes and downloads the tools at the commits tested and the 600 MB Ubuntu image.
+Run `bench/run.sh` to reproduce this. It needs Docker, takes about 15 minutes and downloads the tools at the commits tested and the 600 MB Ubuntu image. To check a change to walletscan, `bench/perf.sh [ref]` times it against another commit (main by default) on the Ubuntu disk, text, random bytes and `bench/make-fuzz.py`'s near misses, and checks both find exactly the same hits.
 
 ## Patterns
 
