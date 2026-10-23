@@ -10,6 +10,7 @@ blob with walletscan, then map hit offsets back to files with -l.
 """
 import bz2
 import collections
+import concurrent.futures
 import getopt
 import gzip
 import io
@@ -180,6 +181,31 @@ def unpack(data, label, depth, blob, notes, passwords):
         unpack(content, sub, depth + 1, blob, notes, passwords)
 
 
+def try_7z(tool, arc, dest, passwords):
+    """Extract arc with each password in turn until one works: (worked, password, directory of the last
+    try). With many passwords several 7z runs go at once, each into a directory of its own, and the
+    results are taken in list order, stopping where one at a time would have: at the first password
+    that works, or the first failure that isn't about the password."""
+    def attempt(i, pw):
+        d = f"{dest}-{i}"
+        r = subprocess.run([tool, "x", "-y", f"-p{pw}", f"-o{d}", arc],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600)
+        return r.returncode == 0, "password" in r.stderr.decode(errors="replace").lower(), d
+
+    width = min(os.cpu_count() or 1, 8) if len(passwords) >= 16 else 1
+    last = None
+    with concurrent.futures.ThreadPoolExecutor(width) as pool:
+        for start in range(0, len(passwords), width):
+            batch = passwords[start:start + width]
+            for pw, (ok, about_password, d) in zip(batch, pool.map(lambda a: attempt(*a), enumerate(batch, start))):
+                last = d
+                if ok:
+                    return True, pw, d
+                if not about_password:
+                    return False, None, d
+    return False, None, last
+
+
 def seven_zip(data, label, notes, passwords):
     tool = shutil.which("7z") or shutil.which("7zz")
     if not tool and not shutil.which("unar"):
@@ -191,18 +217,11 @@ def seven_zip(data, label, notes, passwords):
         with open(arc, "wb") as f:
             f.write(data)
         dest = os.path.join(td, "x")
-        ok = False
-        for pw in passwords if tool else []:
-            shutil.rmtree(dest, ignore_errors=True)
-            r = subprocess.run([tool, "x", "-y", f"-p{pw}", f"-o{dest}", arc],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=600)
-            if r.returncode == 0:
-                ok = True
-                if pw:
-                    notes.append(f"ENCRYPTED archive opened with {pw!r}: {label}")
-                break
-            if "password" not in r.stderr.decode(errors="replace").lower():
-                break
+        ok, pw, tried = try_7z(tool, arc, dest, passwords) if tool else (False, None, None)
+        if tried:
+            dest = tried
+        if ok and pw:
+            notes.append(f"ENCRYPTED archive opened with {pw!r}: {label}")
         if not ok and shutil.which("unar"):
             shutil.rmtree(dest, ignore_errors=True)
             r = subprocess.run(["unar", "-f", "-q", "-o", dest, arc], stdout=subprocess.DEVNULL,
