@@ -943,21 +943,80 @@ static size_t sep_len(const uint8_t *buf, size_t i, size_t len)
     return j - i;
 }
 
+/* Bit k: p[k] is a-z, for 64 bytes. */
+#if defined(__aarch64__)
+static inline uint64_t lower_mask64(const uint8_t *p)
+{
+    static const uint8_t bitv[16] = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
+    const uint8x16_t bits = vld1q_u8(bitv), a = vdupq_n_u8('a'), z = vdupq_n_u8('z');
+    uint8x16_t c[4];
+    for (int q = 0; q < 4; q++) {
+        uint8x16_t v = vld1q_u8(p + 16 * q);
+        c[q] = vandq_u8(vandq_u8(vcgeq_u8(v, a), vcleq_u8(v, z)), bits);
+    }
+    uint8x16_t m = vpaddq_u8(vpaddq_u8(c[0], c[1]), vpaddq_u8(c[2], c[3]));
+    return vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(m, m)), 0);
+}
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+static inline uint64_t lower_mask64(const uint8_t *p)   /* SSE2, always there on x86-64 */
+{
+    const __m128i a = _mm_set1_epi8('a'), span = _mm_set1_epi8('z' - 'a');
+    uint64_t m = 0;
+    for (int q = 0; q < 4; q++) {
+        __m128i t = _mm_sub_epi8(_mm_loadu_si128((const __m128i *)(p + 16 * q)), a);
+        m |= (uint64_t)(_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_min_epu8(t, span), t)) & 0xffff) << (16 * q);
+    }
+    return m;
+}
+#else
+static inline uint64_t lower_mask64(const uint8_t *p)
+{
+    uint64_t m = 0;
+    for (int k = 0; k < 64; k++) m |= (uint64_t)(p[k] >= 'a' && p[k] <= 'z') << k;
+    return m;
+}
+#endif
+
+static inline uint64_t lower_mask_at(const uint8_t *buf, size_t b, size_t len)
+{
+    if (b + 64 <= len) return lower_mask64(buf + b);
+    uint64_t m = 0;
+    for (size_t k = b; k < len && k < b + 64; k++) m |= (uint64_t)(buf[k] >= 'a' && buf[k] <= 'z') << (k - b);
+    return m;
+}
+
 /* Runs of >= min_seed_words list words, with separators as above, in buf[from, to]. */
 static void scan_seed_span(const uint8_t *buf, size_t from, size_t to, size_t len, uint64_t base,
                            uint64_t own_lo, uint64_t own_hi)
 {
-    size_t wstart = 0, run_start = 0, run_end = 0, sep;
-    int wlen = 0, count = 0;
-    for (size_t i = from; i <= to; i++) {
-        uint8_t c = i < len ? buf[i] : 0;
-        if (c >= 'a' && c <= 'z') {
-            if (wlen == 0) wstart = i;
-            wlen++;
-            continue;
+    size_t run_start = 0, run_end = 0, sep, i = from, mb = (size_t)-1;
+    uint64_t m = 0;
+    int count = 0;
+    for (;;) {
+        /* the next word: first a-z at or after i, then the first non a-z after that */
+        size_t ws = i;
+        for (;;) {
+            if (ws > to) goto done;
+            size_t b = ws & ~(size_t)63;
+            if (b != mb) { mb = b; m = lower_mask_at(buf, b, len); }
+            uint64_t x = m >> (ws - b);
+            if (x) { ws += (size_t)__builtin_ctzll(x); break; }
+            ws = b + 64;
         }
-        if (wlen) {
-            /* a word must not be glued to other letters/digits on its left */
+        if (ws > to) break;
+        size_t i2 = ws;
+        for (;;) {
+            size_t b = i2 & ~(size_t)63;
+            if (b != mb) { mb = b; m = lower_mask_at(buf, b, len); }
+            uint64_t x = ~m >> (i2 - b);   /* zero: letters to the end of the block */
+            if (x) { i2 += (size_t)__builtin_ctzll(x); break; }
+            i2 = b + 64;
+        }
+        size_t wstart = ws;
+        int wlen = (int)(i2 - ws);
+        i = i2;
+        uint8_t c = i < len ? buf[i] : 0;
+        {
             int clean_left = wstart == 0 || !((buf[wstart - 1] >= 'A' && buf[wstart - 1] <= 'Z') ||
                                               (buf[wstart - 1] >= '0' && buf[wstart - 1] <= '9'));
             int clean_right = !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'));
@@ -965,17 +1024,12 @@ static void scan_seed_span(const uint8_t *buf, size_t from, size_t to, size_t le
                 if (count == 0) run_start = wstart;
                 count++;
                 run_end = i;
-            } else {
-                goto flush;
-            }
-            wlen = 0;
-            if ((sep = sep_len(buf, i, len))) {
-                i += sep - 1;
-                continue;
+                if ((sep = sep_len(buf, i, len))) {
+                    i += sep;
+                    continue;
+                }
             }
         }
-    flush:
-        wlen = 0;
         if (count >= min_seed_words) {
             /* include the first word's number ("1. ") so a list can be put in order */
             size_t a = run_start;
@@ -996,7 +1050,10 @@ static void scan_seed_span(const uint8_t *buf, size_t from, size_t to, size_t le
             }
         }
         count = 0;
+        i++;
     }
+done:
+    ;
 }
 
 /*
