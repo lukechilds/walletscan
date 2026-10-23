@@ -17,6 +17,7 @@ result:
   walletscan -p patterns/web-wallet.txt -o ram.tsv ram.bin
 """
 import getopt
+import multiprocessing
 import os
 import struct
 import sys
@@ -75,13 +76,17 @@ def xpress_decompress(src, out_len):
             flags = struct.unpack_from("<I", src, ip)[0]
             ip += 4
             flag_count = 32
-        flag_count -= 1
-        if not flags & (1 << flag_count):
-            if ip >= n:
-                break
-            out.append(src[ip])
-            ip += 1
+        # a run of 0 flag bits is that many literal bytes: copy them in one go
+        literals = flag_count - (flags & ((1 << flag_count) - 1)).bit_length()
+        if literals:
+            take = min(literals, out_len - len(out), n - ip)
+            out += src[ip:ip + take]
+            ip += take
+            flag_count -= take
+            if take < literals and len(out) < out_len:
+                break   # input ran out
             continue
+        flag_count -= 1
         if ip + 2 > n:
             break
         match = struct.unpack_from("<H", src, ip)[0]
@@ -124,10 +129,30 @@ def xpress_decompress(src, out_len):
             raise ValueError("match before start of output")
         if offset >= length:
             out += out[start:start + length]
-        else:
-            for k in range(length):
-                out.append(out[start + k])
+        else:   # the match overlaps what it writes: its first offset bytes repeat
+            out += (out[start:] * (length // offset + 1))[:length]
     return bytes(out[:out_len])
+
+
+def carve(fd, off):
+    """(pages, RAM) from the block at off, or None if it isn't a real block."""
+    buf = os.pread(fd, 32 + 16 * PAGE, off)
+    if buf[:8] != MAGIC:
+        return None
+    pages, size = block_geometry(buf)
+    want = pages * PAGE
+    data = buf[32:32 + size]
+    try:
+        return pages, data if size == want else xpress_decompress(data, want)
+    except (ValueError, IndexError):
+        return None    # the magic appearing inside some program, not a real block
+
+
+_fd = None   # the input, for the worker processes
+
+
+def _carve(off):
+    return carve(_fd, off)
 
 
 def main():
@@ -154,29 +179,29 @@ def main():
     if not offsets:
         sys.exit(f"Error: no hiber_xpress hits in {hits_path}")
 
-    fd = os.open(source, os.O_RDONLY)
+    global _fd
+    fd = _fd = os.open(source, os.O_RDONLY)
     sep = b"\0" * 32
     pos = ok = bad = 0
+    # Blocks are decompressed on every CPU (in forked workers) and written in order.
+    pool = multiprocessing.get_context("fork").Pool() if len(offsets) > 100 and (os.cpu_count() or 1) > 1 \
+        and "fork" in multiprocessing.get_all_start_methods() else None
+    blocks = pool.imap(_carve, offsets, chunksize=16) if pool else (carve(fd, off) for off in offsets)
     with open(out_path, "wb") as blob, open(out_path + ".index.tsv", "w") as idx:
-        for i, off in enumerate(offsets):
-            buf = os.pread(fd, 32 + 16 * PAGE, off)
-            if buf[:8] != MAGIC:
+        for i, (off, block) in enumerate(zip(offsets, blocks)):
+            if block is None:
                 bad += 1
                 continue
-            pages, size = block_geometry(buf)
-            want = pages * PAGE
-            data = buf[32:32 + size]
-            try:
-                plain = data if size == want else xpress_decompress(data, want)
-            except (ValueError, IndexError):
-                bad += 1    # the magic appearing inside some program, not a real block
-                continue
+            pages, plain = block
             idx.write(f"{pos}\t{len(plain)}\t{off}\t{pages}\n")
             blob.write(plain + sep)
             pos += len(plain) + len(sep)
             ok += 1
             if (i + 1) % 1000 == 0:
                 print(f"{i + 1}/{len(offsets)} blocks, {human(pos)} out", file=sys.stderr)
+    if pool:
+        pool.close()
+        pool.join()
     os.close(fd)
     print(f"Done: {ok} blocks decompressed, {bad} unusable, {human(pos)} of RAM written to {out_path}")
 
