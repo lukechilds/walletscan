@@ -416,7 +416,7 @@ def analyse_bdb(hits, rep, passwords):
         if found:
             pw, master = found
             masters.append(master)
-            rep.add(f"    -> DECRYPTED with password {pw!r}")
+            rep.add("    -> DECRYPTED")
             rep.secret(f"wallet_master_key\t{master.hex()}\tpassword={pw!r}\t{where(h)}")
         else:
             rep.add(f"    -> none of the {len(passwords)} passwords worked")
@@ -675,14 +675,14 @@ def electrum_decrypt_fields(raw, h, rep, passwords, tried):
 
 def report_electrum_plain(text, pw, h, rep):
     if text[:4] in EXT_KEYS:
-        rep.add(f"    -> Electrum {text[:4]} DECRYPTED with {pw!r}")
+        rep.add(f"    -> Electrum {text[:4]} DECRYPTED")
         rep.secret(f"electrum_xprv_decrypted\t{text}\tpassword={pw!r}\t{where(h)}")
     elif wif_keys(text.split(":")[-1]):
         for w, addr in wif_keys(text.split(":")[-1]):
-            rep.add(f"    -> Electrum key DECRYPTED with {pw!r}, address {addr}")
+            rep.add(f"    -> Electrum key DECRYPTED, address {addr}")
             rep.secret(f"electrum_key_decrypted\t{w}\t{addr}\t{where(h)}")
     else:
-        rep.add(f"    -> Electrum seed DECRYPTED with {pw!r}")
+        rep.add("    -> Electrum seed DECRYPTED")
         rep.secret(f"electrum_seed_decrypted\t{text}\tpassword={pw!r}\t{where(h)}")
 
 
@@ -761,7 +761,8 @@ def blockchain_keys(wallet, h, rep, passwords):
         if wallet.get("keys"):
             second = first_password(second_password, passwords, 2 * (n or 10) + 22)
             if second:
-                rep.add(f"    -> second password is {second[0]!r}")
+                rep.add("    -> second password found")
+                rep.secret(f"blockchain_second_password\t{second[0]!r}\t\t{where(h)}")
         if not second:
             rep.add(f"    -> has a second password, none of the {len(passwords)} passwords worked")
             return
@@ -912,7 +913,7 @@ def analyse_encrypted(hits, rep, passwords):
             counts["openssl"] += 1
             text = plain.decode("latin-1")
             rep.add(f"[openssl/MultiBit backup] at {where(h)}")
-            rep.add(f"    -> DECRYPTED with {pw!r}")
+            rep.add("    -> DECRYPTED")
             rep.secret(f"openssl_decrypted\t{text!r}\tpassword={pw!r}\t{where(h)}")
             for w, addr in wif_keys(text):
                 rep.add(f"    [backup key] address {addr}")
@@ -920,12 +921,12 @@ def analyse_encrypted(hits, rep, passwords):
         elif data.startswith(b"BIE1"):
             counts["electrum"] += 1
             rep.add(f"[Electrum 2.8+ encrypted wallet] at {where(h)}")
-            rep.add(f"    -> DECRYPTED with {pw!r}")
+            rep.add("    -> DECRYPTED")
             electrum_wallet_json(plain, pw, h, rep, passwords)
         else:
             counts["blockchain"] += 1
             rep.add(f"[blockchain.info wallet backup] at {where(h)}")
-            rep.add(f"    -> DECRYPTED with {pw!r}")
+            rep.add("    -> DECRYPTED")
             rep.secret(f"blockchain_backup_decrypted\t{plain.decode('latin-1')!r}\tpassword={pw!r}\t{where(h)}")
             try:
                 wallet = json.loads(plain.decode("latin-1"))
@@ -956,7 +957,10 @@ def analyse_mentions(hits, rep):
             snippet = re.sub(rb"[^\x20-\x7e]+", b" ", raw).decode()[:220]
             uniq.setdefault(snippet, h)
         for snippet, h in list(uniq.items())[:25]:
-            rep.add(f"    {h.source}@{h.off}: {snippet}")
+            if kind == "bitcoin_conf_rpc":     # holds the RPC password
+                rep.secret(f"{kind}\t{snippet!r}\t\t{where(h)}")
+            else:
+                rep.add(f"    {h.source}@{h.off}: {snippet}")
         rep.summary[kind] = len(hs)
     if not any_found:
         rep.add("none")
@@ -1084,7 +1088,7 @@ def main():
     found, counted = [], set()
     for l in shown:
         t = tag(l)
-        if counts[t] <= 5:
+        if counts[t] <= 5 or not l.lstrip().startswith("["):     # "-> DECRYPTED" follows each find
             found.append(l)
         elif t not in counted:
             counted.add(t)

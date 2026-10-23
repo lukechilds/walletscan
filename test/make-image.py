@@ -164,6 +164,7 @@ def main():
     # Two encrypted Bitcoin Core wallets with different passwords and master keys.
     plant(16 << 20, core_encrypted(2, "hunter7", 7))
     plant(17 << 20, core_encrypted(3, "hunter8", 8))
+    plant(18 << 20, b"server=1\nrpcuser=bitcoinrpc\nrpcpassword=hunter9\n")
     page = b'{"sharedKey":"55555555-6666-7777-8888-999999999999"}'.ljust(4096, b" ")
     plant(40 << 20, xpress_block(page))
 

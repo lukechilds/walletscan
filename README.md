@@ -70,10 +70,10 @@ This is the test disk from [`test/make-image.py`](test/make-image.py): 48 MiB of
 
 ```
 $ walletscan -p patterns/footprint.txt -o test-disk.tsv test-disk.img
-Done: scanned 48.0 MiB in 0s, 26 hits
+Done: scanned 48.0 MiB in 0s, 31 hits
 
 $ walletscan-analyze -P passwords.txt test-disk.tsv
-26 hits analysed, 26 secrets written to walletscan-report/secrets.txt
+31 hits analysed, 31 secrets written to walletscan-report/secrets.txt
 Full report: walletscan-report/report.txt
 
 [wif_uncompressed] address 1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm  at test-disk @ byte 1048581
@@ -81,36 +81,45 @@ Full report: walletscan-report/report.txt
 [zprv] extended private key at test-disk @ byte 11534342
 [der] VERIFIED key, address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH  at test-disk @ byte 3145774
 [key record] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH  at test-disk @ byte 3145728
+[ckey record, encrypted] address 1cMh228HTCiwS8ZsaakH8A8wze1JR5ZsP  at test-disk @ byte 16777356
+[ckey record, encrypted] address 1CUNEBjYrCn2y1SdiUMohaKUi4wpP326Lb  at test-disk @ byte 17825932
+[mkey] encrypted master key, 1000 iterations, at test-disk @ byte 16777216
+    -> DECRYPTED
+[mkey] encrypted master key, 1000 iterations, at test-disk @ byte 17825792
+    -> DECRYPTED
+    [ckey decrypted] address 1cMh228HTCiwS8ZsaakH8A8wze1JR5ZsP
+    [ckey decrypted] address 1CUNEBjYrCn2y1SdiUMohaKUi4wpP326Lb
 [bip39] 12-word phrase at test-disk @ byte 10485760
 [bip39] 12-word phrase at test-disk @ byte 33554403
 [electrum_wallet] 2 hits, 2 distinct
-    -> Electrum seed DECRYPTED with 'hunter5'
+    -> Electrum seed DECRYPTED
 [blockchain_backup] 2 hits, 2 distinct
 [electrum_keystore] 1 hits, 1 distinct
-    -> Electrum xprv DECRYPTED with 'hunter5'
+    -> Electrum xprv DECRYPTED
 [electrum_encrypted] 2 hits, 2 distinct
 [blockchain.info wallet backup] at test-disk @ byte 6291510
-    -> DECRYPTED with 'hunter2'
+    -> DECRYPTED
     [blockchain.info key] address 1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm
 [blockchain.info wallet backup] at test-disk @ byte 8388608
-    -> DECRYPTED with 'hunter3'
+    -> DECRYPTED
     [blockchain.info key] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH
 [openssl/MultiBit backup] at test-disk @ byte 9437184
-    -> DECRYPTED with 'hunter4'
+    -> DECRYPTED
     [backup key] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH
 [Electrum 2.8+ encrypted wallet] at test-disk @ byte 13631488
-    -> DECRYPTED with 'hunter6'
-    -> Electrum seed DECRYPTED with 'hunter6'
-    -> Electrum xprv DECRYPTED with 'hunter6'
+    -> DECRYPTED
+    -> Electrum seed DECRYPTED
+    -> Electrum xprv DECRYPTED
 [blockchain_name] 1 hits: test-disk x1
+[bitcoin_conf_rpc] 1 hits: test-disk x1
 [bci_address_url] 1 hits
 [bitcoin_uri] 1 hits
 ```
 
 `walletscan-report/` then contains:
 
-- `report.txt` the full report, with no secrets in it, safe to share for help
-- `secrets.txt` every private key, seed phrase and decrypted wallet with its address and location on disk
+- `report.txt` the full report, with the keys, seeds and passwords left out (it still lists your addresses and quotes text from the disk, so keep it private too)
+- `secrets.txt` every private key, seed phrase, password and decrypted wallet with its address and location on disk
 - `summary.json` counts per category and every address found
 
 Raw hits are TSV, one per line: byte offset, hit type and the match with surrounding context (hex for binary records, escaped text otherwise).
@@ -246,7 +255,7 @@ On a real disk expect thousands of blocks and hundreds of MiB of RAM. Some "bloc
 
 ## Security
 
-`secrets.txt` holds private keys. Keep it somewhere safe and move any coins you find to a new wallet.
+`secrets.txt` holds private keys, and so do the scan's hits file and anything the extras unpack. Keep them somewhere safe and move any coins you find to a new wallet.
 
 Only scan disks you own or have permission to examine.
 
