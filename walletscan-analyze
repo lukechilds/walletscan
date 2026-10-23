@@ -243,7 +243,7 @@ Hit = collections.namedtuple("Hit", "source off type payload")
 
 
 def load_hits(paths):
-    hits, seen = [], set()
+    hits, seen, same = [], set(), {}   # same: one copy of each payload (a disk has many copies of the same blob)
     for path in paths:
         source = os.path.basename(path).rsplit(".", 1)[0]
         with open(path, encoding="latin-1") as f:
@@ -251,7 +251,7 @@ def load_hits(paths):
                 parts = line.rstrip("\n").split("\t", 2)
                 if len(parts) != 3 or not parts[0].isdigit():
                     continue
-                h = Hit(source, int(parts[0]), parts[1], parts[2])
+                h = Hit(source, int(parts[0]), sys.intern(parts[1]), same.setdefault(parts[2], parts[2]))
                 if (h.source, h.off, h.type) not in seen:   # overlapping re-scans
                     seen.add((h.source, h.off, h.type))
                     hits.append(h)
