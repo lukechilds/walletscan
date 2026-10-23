@@ -9,10 +9,12 @@ OpenDocument files, PDF Flate streams; encrypted archives are tried with the
 blob with walletscan, then map hit offsets back to files with -l.
 """
 import bz2
+import collections
 import getopt
 import gzip
 import io
 import lzma
+import multiprocessing
 import os
 import re
 import shutil
@@ -80,6 +82,32 @@ class Blob:
     def close(self):
         self.f.close()
         self.idx.close()
+
+    def append(self, part):
+        """Add a Part's members (unpacked by a worker) after what's here."""
+        for pos, length, label in part.entries:
+            self.idx.write(f"{self.pos + pos}\t{length}\t{label}\n")
+        with open(part.path, "rb") as f:
+            shutil.copyfileobj(f, self.f, 1 << 20)
+        os.remove(part.path)
+        self.pos += part.pos
+
+
+class Part:
+    """A Blob for one input file's members, unpacked in a worker: a file of its own plus index entries."""
+    def __init__(self, path):
+        self.path, self.f, self.pos, self.entries = path, open(path, "wb"), 0, []
+
+    def add(self, label, data):
+        if not data:
+            return
+        self.entries.append((self.pos, len(data), label))
+        self.f.write(data + SEP)
+        self.pos += len(data) + len(SEP)
+
+    def close(self):
+        self.f.close()
+        self.f = None   # picklable, to send back
 
 
 def pdf_streams(data):
@@ -191,6 +219,35 @@ def seven_zip(data, label, notes, passwords):
     return members
 
 
+BIG = 128 << 20   # archives bigger than this are unpacked one at a time
+_job = None       # (out_dir, passwords) for the worker processes
+
+
+def unpack_file(path, passwords, blob):
+    """Unpack one input file into blob: (bytes read or None, notes)."""
+    notes = []
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        return None, [f"read error {path}: {e}"]
+    try:
+        unpack(data, path, 0, blob, notes, passwords)
+    except Exception as e:                      # one bad archive mustn't stop the run
+        notes.append(f"failed {path}: {type(e).__name__}: {e}")
+    return len(data), notes
+
+
+def _unpack_part(task):
+    i, path = task
+    part = Part(os.path.join(_job[0], f".part-{i}"))
+    try:
+        size, notes = unpack_file(path, _job[1], part)
+    finally:
+        part.close()
+    return part, size, notes
+
+
 def candidates(paths, max_size):
     for path in paths:
         if os.path.isfile(path):
@@ -254,21 +311,54 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     blob, notes = Blob(out_dir), []
     n = total = 0
-    for path in candidates(args, max_size):
-        try:
-            with open(path, "rb") as f:
-                data = f.read()
-        except OSError as e:
-            notes.append(f"read error {path}: {e}")
-            continue
+
+    def done(size, file_notes):
+        nonlocal n, total
+        notes.extend(file_notes)
+        if size is None:
+            return
         n += 1
-        total += len(data)
-        try:
-            unpack(data, path, 0, blob, notes, passwords)
-        except Exception as e:                      # one bad archive mustn't stop the run
-            notes.append(f"failed {path}: {type(e).__name__}: {e}")
+        total += size
         if n % 100 == 0:
             log(f"{n} archives, {human(total)} read, {human(blob.pos)} unpacked")
+
+    # Files are unpacked by worker processes, several at once, and added to the blob in their
+    # original order. Big ones are unpacked here, one at a time, so memory stays bounded.
+    global _job
+    _job = (out_dir, passwords)
+    workers = min(os.cpu_count() or 1, 8)
+    pool = multiprocessing.get_context("fork").Pool(workers) \
+        if workers > 1 and "fork" in multiprocessing.get_all_start_methods() else None
+    pending = collections.deque()
+
+    def finish_one():
+        part, size, file_notes = pending.popleft().get()
+        if size is not None:
+            blob.append(part)
+        else:
+            os.remove(part.path)
+        done(size, file_notes)
+
+    try:
+        for i, path in enumerate(candidates(args, max_size)):
+            try:
+                big = os.path.getsize(path) > BIG
+            except OSError:
+                big = False
+            if pool and not big:
+                pending.append(pool.apply_async(_unpack_part, ((i, path),)))
+                if len(pending) > 2 * workers:
+                    finish_one()
+                continue
+            while pending:
+                finish_one()
+            done(*unpack_file(path, passwords, blob))
+        while pending:
+            finish_one()
+    finally:
+        if pool:
+            pool.close()
+            pool.join()
     blob.close()
     with open(os.path.join(out_dir, "notes.txt"), "w", errors="backslashreplace") as f:
         f.write("".join(x + "\n" for x in notes))
