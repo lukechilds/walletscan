@@ -186,7 +186,7 @@ def main():
     # Blocks are decompressed on every CPU (in forked workers) and written in order.
     pool = multiprocessing.get_context("fork").Pool() if len(offsets) > 100 and (os.cpu_count() or 1) > 1 \
         and "fork" in multiprocessing.get_all_start_methods() else None
-    blocks = pool.imap(_carve, offsets, chunksize=16) if pool else (carve(fd, off) for off in offsets)
+    blocks = pool.imap(_carve, offsets, chunksize=256) if pool else (carve(fd, off) for off in offsets)
     with open(out_path, "wb") as blob, open(out_path + ".index.tsv", "w") as idx:
         for i, (off, block) in enumerate(zip(offsets, blocks)):
             if block is None:
