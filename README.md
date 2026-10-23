@@ -160,7 +160,7 @@ The test disk is a 64 MiB ext4 file system with one of each wallet and key type 
 | **Found** | 16 of 16 | 3 of 16 | 1 of 16 | 11 of 16 |
 | **Found after the files are deleted** | 15 of 16 | 3 of 16 | 1 of 16 | 0 of 16 |
 | **Time to search the 3.5 GiB Ubuntu disk** | 0.2 s | 6.8 s | 0.7 s | 215.7 s (1.5 GiB of files) |
-| **Speed** | 15,583 MiB/s | 529 MiB/s | 5,349 MiB/s | 7 MiB/s |
+| **Speed** | 15,583 MiB/s | 529 MiB/s (29x slower) | 5,349 MiB/s (2.9x slower) | 7 MiB/s (2,131x slower) |
 
 - pywallet reads the bytes after each `key` record, but Berkeley DB stores a record's value before its key, so it gets each key from the next record and misses the last one on every page. When every encrypted key decrypts it also drops the unencrypted keys it found, so it's shown with its best result from runs with and without passwords.
 - walletfinder finds wallet files for BTCRecover to crack, so it reports encrypted wallets without opening them and skips unencrypted Bitcoin Core wallets. It only reads files, so deleted files and raw disks are invisible to it. It checks a seed's checksum over the whole run of words, so the 12 word seed after "keep safe" fails.

@@ -192,7 +192,10 @@ def detection(times):
         print(f"| **{label}** | " + " | ".join(f"{n} of {len(ROWS)}" for n in found) + " |")
     if times:
         print("| **Time to search the 3.5 GiB Ubuntu disk** | " + " | ".join(times.get(t, ("–",))[0] for t in TOOLS) + " |")
-        print("| **Speed** | " + " | ".join(times.get(t, (0, "–"))[1] for t in TOOLS) + " |")
+        fast = times["walletscan"][1]
+        speeds = [f"{v:,.0f} MiB/s" + (f" ({fast / v:,.{0 if fast / v >= 10 else 1}f}x slower)" if t != "walletscan" else "")
+                  for t, v in ((t, times[t][1]) for t in TOOLS if t in times)]
+        print("| **Speed** | " + " | ".join(speeds) + " |")
 
 
 def speed():
@@ -229,7 +232,7 @@ def speed():
         if t is None:
             continue
         out.append(f"| {label} | {what} | {t:.1f} s | {size / 2**20 / t:,.0f} MiB/s | {mem / 1024:,.0f} MiB |")
-        times.setdefault(tool.split("-")[0], (f"{t:.1f} s", f"{size / 2**20 / t:,.0f} MiB/s"))
+        times.setdefault(tool.split("-")[0], (f"{t:.1f} s", size / 2**20 / t))
     times["walletfinder"] = (times["walletfinder"][0] + f" ({gib(nbytes)} of files)", times["walletfinder"][1])
     a = median("walletscan-analyze", 0)
     out.append(f"\nwalletscan-analyze took {a:.1f} s on the hits. Median of {len(rounds)} runs.")
