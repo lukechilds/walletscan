@@ -283,10 +283,6 @@ docker run --rm -v "$PWD:/out" --device /dev/sdb:/dev/sdb:r walletscan -o /out/s
 docker run --rm -v "$PWD:/out" --entrypoint walletscan-analyze walletscan -o /out/report /out/sdb.tsv
 ```
 
-## Credits
-
-The BIP39 word list is from [bitcoin/bips](https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt) and the old Electrum word list from [Electrum](https://github.com/spesmilo/electrum).
-
 ## License
 
 MIT © Luke Childs
