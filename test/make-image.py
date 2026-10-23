@@ -129,6 +129,59 @@ def xpress_block(page):
     return header + data
 
 
+def xpress_compress(data):
+    """Plain LZ77 Xpress (MS-XCA 2.3), greedy: every kind of match length and overlapping matches."""
+    out, flags, nflags, flag_pos, nibble, i = bytearray(4), 0, 0, 0, None, 0
+    last = {}
+    while i < len(data):
+        best_len = best_off = 0
+        for j in last.get(data[i:i + 3], [])[-64:]:
+            n = 0
+            while i + n < len(data) and data[j + n] == data[i + n]:
+                n += 1
+            if n > best_len and i - j <= 8192:
+                best_len, best_off = n, i - j
+        for k in range(i, i + max(best_len, 1)):
+            last.setdefault(data[k:k + 3], []).append(k)
+        if best_len >= 3:
+            out += struct.pack("<H", (best_off - 1) << 3 | min(best_len - 3, 7))
+            n = best_len - 3
+            if n >= 7:
+                n -= 7
+                if nibble is None:
+                    nibble = len(out)
+                    out.append(min(n, 15))
+                else:
+                    out[nibble] |= min(n, 15) << 4
+                    nibble = None
+                if n >= 15:
+                    n -= 15
+                    if n < 255:
+                        out.append(n)
+                    else:
+                        out.append(255)
+                        out += struct.pack("<H", best_len - 3)
+            flags, i = flags << 1 | 1, i + best_len
+        else:
+            out.append(data[i])
+            flags, i = flags << 1, i + 1
+        nflags += 1
+        if nflags == 32:
+            out[flag_pos:flag_pos + 4] = struct.pack("<I", flags)
+            flag_pos, flags, nflags = len(out), 0, 0
+            out += bytes(4)
+    out[flag_pos:flag_pos + 4] = struct.pack("<I", (flags << (32 - nflags) | (1 << (32 - nflags)) - 1) & 0xffffffff)
+    return bytes(out)
+
+
+def xpress_compressed_block(ram):
+    """A hiberfil.sys Xpress block holding len(ram) // 4096 pages, compressed."""
+    data = xpress_compress(ram)
+    data += bytes(-len(data) % 8)
+    header = b"\x81\x81xpress" + bytes([len(ram) // 4096 - 1]) + struct.pack("<I", (len(data) - 1) << 10)[1:4] + bytes(20)
+    return header + data
+
+
 def main():
     img, archives = sys.argv[1], sys.argv[2]
     rnd = random.Random(1)
@@ -167,6 +220,11 @@ def main():
     plant(18 << 20, b"server=1\nrpcuser=bitcoinrpc\nrpcpassword=hunter9\n")
     page = b'{"sharedKey":"55555555-6666-7777-8888-999999999999"}'.ljust(4096, b" ")
     plant(40 << 20, xpress_block(page))
+    # Two pages of RAM, compressed: long zero runs, repeated text and a key on the second page. The
+    # block starts just before a 4 MiB scan chunk ends, so it's read again in full.
+    ram = (b"\0" * 1500 + b"Firefox session " * 40 + b"x" * 300 + bytes(range(256)) * 3).ljust(4096, b"\0")
+    ram += (b"Firefox session " * 9 + b"key " + wa.wif(4, True).encode() + b"\n").ljust(4096, b"\0")
+    plant((44 << 20) - 200, xpress_compressed_block(ram))
 
     with open(img, "wb") as f:
         f.write(disk)

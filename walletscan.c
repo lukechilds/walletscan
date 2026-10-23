@@ -13,7 +13,9 @@
  *     (blockchain.info v0 backups, Electrum 2.8+ wallet files);
  *   - runs of seed words (BIP39 / old Electrum, plus any -w lists), one per
  *     line or numbered too;
- *   - user patterns from -p files.
+ *   - user patterns from -p files;
+ *   - all of the above in Windows hibernation file remnants, which are
+ *     compressed: each block is decompressed and its RAM scanned.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -93,6 +95,9 @@ static ssize_t read_at(uint8_t *dst, size_t n, uint64_t off)
 #define OUT_MAX (1u << 20)
 static _Thread_local char *obuf;
 static _Thread_local size_t olen, ocap;
+static _Thread_local int in_ram;           /* scanning a decompressed hibernation block... */
+static _Thread_local uint64_t ram_off;     /* ...which starts here on disk */
+static _Thread_local uint64_t ram_hits;
 
 static void out_flush(void)
 {
@@ -106,6 +111,10 @@ static void out_flush(void)
 
 static void emit(uint64_t off, const char *type, const char *payload)
 {
+    if (in_ram) {
+        off = ram_off;
+        ram_hits++;
+    }
     size_t need = 24 + strlen(type) + strlen(payload);
     if (olen + need > ocap) obuf = realloc(obuf, ocap = (olen + need) * 2);
     olen += sprintf(obuf + olen, "%llu\t%s\t%s\n", (unsigned long long)off, type, payload);
@@ -206,7 +215,7 @@ static void sha256(const uint8_t *data, size_t len, uint8_t out32[32])
 
 /* ---- signatures -------------------------------------------------------- */
 
-enum { HEX, TEXT };
+enum { HEX, TEXT, XPRESS };   /* XPRESS: a hibernation block to decompress, not a hit */
 
 typedef struct {
     const char *name;
@@ -334,6 +343,8 @@ static void index_sigs(void)
     }
 }
 
+static void xpress_found(uint64_t off);
+
 /* Report every signature that starts at buf[i]. */
 static void sig_check(const uint8_t *buf, size_t len, size_t i, uint64_t base, uint64_t own_lo, uint64_t own_hi)
 {
@@ -343,6 +354,10 @@ static void sig_check(const uint8_t *buf, size_t len, size_t i, uint64_t base, u
     for (size_t j = 0; j < nby_first2[key]; j++) {
         const signature_t *s = &sigs[by_first2[key][j]];
         if (s->len > len - i || memcmp(buf + i, s->pat, s->len)) continue;
+        if (s->fmt == XPRESS) {
+            if (!in_ram) xpress_found(off);
+            continue;
+        }
         size_t a = i > s->before ? i - s->before : 0;
         size_t b = i + s->len + s->after;
         if (b > len) b = len;
@@ -1089,7 +1104,154 @@ static void scan_seeds(const uint8_t *buf, size_t len, uint64_t base, uint64_t o
     }
 }
 
+/* ---- hibernation files ------------------------------------------------- */
+
+/*
+ * Windows XP - 7 compress RAM into hiberfil.sys as Xpress blocks: the magic
+ * below, a 32 byte header (byte 8 = pages - 1, bytes 9..11 = compressed size)
+ * then up to 16 pages of plain LZ77 Xpress (MS-XCA 2.4.4). Old hibernation
+ * files leave thousands of them in free space, and a wallet open at the time
+ * is in there but invisible until decompressed. Each block found is
+ * decompressed and its RAM scanned like any other data, with its hits
+ * reported at the block's offset (and a hiberfil_block line saying so).
+ */
+#define PAGE      4096u
+#define XPRESS_IN (32 + 16 * PAGE)   /* header and compressed data read for a block */
+static const signature_t xpress_sig = { "hiber_xpress", "\x81\x81xpress", 8, 0, 0, XPRESS };
+static atomic_uint_fast64_t hiber_blocks, hiber_bytes;
+static _Thread_local uint64_t *xpress_offs;   /* blocks found in the current chunk */
+static _Thread_local size_t nxpress, cxpress;
+static _Thread_local uint8_t *xpress_in, *xpress_ram;
+
+static void xpress_found(uint64_t off)
+{
+    if (nxpress == cxpress) xpress_offs = realloc(xpress_offs, (cxpress = cxpress * 2 + 16) * sizeof(*xpress_offs));
+    xpress_offs[nxpress++] = off;
+}
+
+static unsigned rd16(const uint8_t *p) { return p[0] | p[1] << 8; }
+static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+
+/* Plain LZ77 Xpress of src[0, n) into dst, up to cap bytes. Stops at the end of the input; -1 if it isn't valid. */
+static ssize_t xpress_decompress(const uint8_t *src, size_t n, uint8_t *dst, size_t cap)
+{
+    size_t ip = 0, op = 0, half = 0;
+    uint32_t flags = 0;
+    int nflags = 0;
+    while (op < cap) {
+        if (nflags == 0) {
+            if (ip + 4 > n) break;
+            flags = rd32(src + ip);
+            ip += 4;
+            nflags = 32;
+        }
+        if (!(flags >> --nflags & 1)) {   /* a literal byte */
+            if (ip >= n) break;
+            dst[op++] = src[ip++];
+            continue;
+        }
+        if (ip + 2 > n) break;
+        size_t match = rd16(src + ip), length = match & 7, offset = (match >> 3) + 1;
+        ip += 2;
+        if (length == 7) {   /* longer: a nibble (two matches share a byte), then a byte, then 16 or 32 bits */
+            if (half == 0) {
+                if (ip >= n) break;
+                length = src[ip] & 15;
+                half = ip++;
+            } else {
+                length = src[half] >> 4;
+                half = 0;
+            }
+            if (length == 15) {
+                if (ip >= n) break;
+                length = src[ip++];
+                if (length == 255) {
+                    if (ip + 2 > n) break;
+                    length = rd16(src + ip);
+                    ip += 2;
+                    if (length == 0) {
+                        if (ip + 4 > n) break;
+                        length = rd32(src + ip);
+                        ip += 4;
+                    }
+                    if (length < 15 + 7) return -1;
+                    length -= 15 + 7;
+                }
+                length += 15;
+            }
+            length += 7;
+        }
+        length += 3;
+        if (offset > op) return -1;   /* before the start of the output */
+        for (size_t k = 0; k < length && op < cap; k++, op++) dst[op] = dst[op - offset];
+    }
+    return (ssize_t)op;
+}
+
+static void scan_all(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi, uint64_t end);
+
+/* Decompress the blocks found in a chunk (buf holds the input from lo) and scan their RAM. */
+static void scan_xpress_blocks(const uint8_t *buf, size_t len, uint64_t lo)
+{
+    if (!nxpress) return;
+    if (!xpress_ram) {
+        xpress_in = malloc(XPRESS_IN);
+        xpress_ram = malloc(256 * PAGE);
+    }
+    uint8_t *in = xpress_in, *ram = xpress_ram;
+    for (size_t b = 0; b < nxpress; b++) {
+        uint64_t off = xpress_offs[b];
+        const uint8_t *blk;
+        size_t got;
+        if (off - lo + XPRESS_IN <= len) {
+            blk = buf + (off - lo);
+            got = XPRESS_IN;
+        } else {   /* runs past the chunk */
+            ssize_t r = read_at(in, XPRESS_IN, off);
+            if (r < 32) continue;
+            blk = in;
+            got = (size_t)r;
+        }
+        size_t pages = blk[8] + 1u, want = pages * PAGE;
+        size_t size = (((size_t)blk[11] << 24 | (size_t)blk[10] << 16 | (size_t)blk[9] << 8) >> 10) + 1;
+        size = (size + 7) & ~(size_t)7;
+        size_t avail = got - 32 < size ? got - 32 : size;
+        ssize_t n;
+        if (size == want) {   /* stored uncompressed */
+            memcpy(ram, blk + 32, avail);
+            n = (ssize_t)avail;
+        } else {
+            n = xpress_decompress(blk + 32, avail, ram, want);
+        }
+        if (n < 0) continue;   /* the magic appearing inside some program, not a real block */
+        atomic_fetch_add(&hiber_blocks, 1);
+        atomic_fetch_add(&hiber_bytes, (uint64_t)n);
+        in_ram = 1;
+        ram_off = off;
+        ram_hits = 0;
+        scan_all(ram, (size_t)n, 0, 0, UINT64_MAX, (uint64_t)n);
+        in_ram = 0;
+        if (ram_hits) {
+            char pl[64];
+            snprintf(pl, sizeof(pl), "%zu pages, %zd bytes of RAM, %llu hits", pages, n, (unsigned long long)ram_hits);
+            emit(off, "hiberfil_block", pl);
+        }
+    }
+    nxpress = 0;
+}
+
 /* ---- driver ------------------------------------------------------------ */
+
+/* Every detector over buf, which starts at base; hits are reported if they start in [own_lo, own_hi). */
+static void scan_all(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi, uint64_t end)
+{
+    scan_sigs(buf, len, base, own_lo, own_hi);
+    if (!patterns_only) {
+        scan_b58(buf, len, base, own_lo, own_hi);
+        scan_b64(buf, len, base, own_lo, own_hi, end);
+        scan_seeds(buf, len, base, own_lo, own_hi);
+    }
+}
 
 static void *worker(void *arg)
 {
@@ -1110,18 +1272,17 @@ static void *worker(void *arg)
             got += r;
         }
         if (atomic_load(&read_failed)) break;
-        scan_sigs(buf, got, it->lo, it->own_lo, it->own_hi);
-        if (!patterns_only) {
-            scan_b58(buf, got, it->lo, it->own_lo, it->own_hi);
-            scan_b64(buf, got, it->lo, it->own_lo, it->own_hi, it->end);
-            scan_seeds(buf, got, it->lo, it->own_lo, it->own_hi);
-        }
+        scan_all(buf, got, it->lo, it->own_lo, it->own_hi, it->end);
+        scan_xpress_blocks(buf, got, it->lo);
         out_flush();
         atomic_fetch_add(&bytes_done, it->own_hi - it->own_lo);
     }
     out_flush();
     free(buf);
     free(obuf);
+    free(xpress_offs);
+    free(xpress_in);
+    free(xpress_ram);
     atomic_fetch_add(&workers_done, 1);
     return NULL;
 }
@@ -1319,6 +1480,8 @@ int main(int argc, char **argv)
         memcpy(sigs, builtin_sigs, sizeof(builtin_sigs));
     }
     for (int i = 0; i < npattern_files; i++) load_patterns(pattern_files[i]);
+    sigs = realloc(sigs, (nsigs + 1) * sizeof(*sigs));
+    sigs[nsigs++] = xpress_sig;   /* hibernation blocks are always decompressed and scanned */
     index_sigs();
     teddy_init();
 
@@ -1392,6 +1555,9 @@ int main(int argc, char **argv)
         char a[32];
         fprintf(stderr, "Done: scanned %s in %.0fs, %llu hits\n", human(bytes_total, a),
                 elapsed(&t0), (unsigned long long)atomic_load(&nhits));
+        if (atomic_load(&hiber_blocks))
+            fprintf(stderr, "Including %s of RAM from %llu hibernation file blocks\n", human(atomic_load(&hiber_bytes), a),
+                    (unsigned long long)atomic_load(&hiber_blocks));
     }
     if (atomic_load(&read_failed)) {
         fprintf(stderr, "Error: scan incomplete, stopped after a read error\n");

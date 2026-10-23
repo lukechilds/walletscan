@@ -6,7 +6,7 @@
 
 `walletscan` reads a disk, disk image or file byte by byte looking for anything that can spend Bitcoin: Bitcoin Core `wallet.dat` keys, Electrum, blockchain.info, MultiBit and Armory wallets, WIF private keys, Casascius mini keys, BIP38 keys, xprvs/zprvs and seed phrases.
 
-It ignores the filesystem completely, so it also finds deleted files, fragments of files that have since been overwritten, stale copies left behind by editors and defragmenters, swap, crash dumps and browser caches. If a wallet was ever written to the disk and those sectors haven't been reused, `walletscan` will find it.
+It ignores the filesystem completely, so it also finds deleted files, fragments of files that have since been overwritten, stale copies left behind by editors and defragmenters, swap, crash dumps and browser caches. Windows hibernation files hold compressed RAM, so it decompresses them and scans that too, which can turn up a wallet that was open in a browser. If a wallet was ever written to the disk and those sectors haven't been reused, `walletscan` will find it.
 
 Raw scans are noisy, random data matches wallet signatures all the time. `walletscan-analyze` separates the real thing from the noise by validating every hit cryptographically. Private keys must be valid secp256k1 keys and match the public key stored next to them, seed phrases must pass their checksum and wallet records must parse. Encrypted wallets are tried against any passwords you give it.
 
@@ -66,19 +66,21 @@ Examples:
 
 ## Example
 
-This is the test disk from [`test/make-image.py`](test/make-image.py): 48 MiB of random data with well known (and worthless) test keys planted in it, some of them in encrypted wallets. `passwords.txt` holds their passwords, `hunter2` to `hunter6`.
+This is the test disk from [`test/make-image.py`](test/make-image.py): 48 MiB of random data with well known (and worthless) test keys planted in it, some of them in encrypted wallets or compressed hibernation file blocks. `passwords.txt` holds their passwords, `hunter2` to `hunter8`.
 
 ```
 $ walletscan -p patterns/footprint.txt -o test-disk.tsv test-disk.img
-Done: scanned 48.0 MiB in 0s, 31 hits
+Done: scanned 48.0 MiB in 0s, 35 hits
+Including 12.0 KiB of RAM from 2 hibernation file blocks
 
 $ walletscan-analyze -P passwords.txt test-disk.tsv
-31 hits analysed, 31 secrets written to walletscan-report/secrets.txt
+33 hits analysed, 33 secrets written to walletscan-report/secrets.txt
 Full report: walletscan-report/report.txt
 
 [wif_uncompressed] address 1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm  at test-disk @ byte 1048581
 [wif_compressed] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH  at test-disk @ byte 2097152
 [zprv] extended private key at test-disk @ byte 11534342
+[wif_compressed] address 1JtK9CQw1syfWj1WtFMWomrYdV3W2tWBF9  at test-disk @ byte 46137144 (hibernation file RAM)
 [der] VERIFIED key, address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH  at test-disk @ byte 3145774
 [key record] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH  at test-disk @ byte 3145728
 [ckey record, encrypted] address 1cMh228HTCiwS8ZsaakH8A8wze1JR5ZsP  at test-disk @ byte 16777356
@@ -97,6 +99,7 @@ Full report: walletscan-report/report.txt
 [electrum_keystore] 1 hits, 1 distinct
     -> Electrum xprv DECRYPTED
 [electrum_encrypted] 2 hits, 2 distinct
+[blockchain_wallet_json] 1 hits, 1 distinct
 [blockchain.info wallet backup] at test-disk @ byte 6291510
     -> DECRYPTED
     [blockchain.info key] address 1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm

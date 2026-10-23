@@ -75,12 +75,14 @@ if grep -q wif_compressed "$tmp/range.tsv"; then
   echo "FAIL  -r scanned outside its range"; failures=$((failures + 1))
 fi
 
-# Hibernation file remnants.
-./walletscan -q -P -p patterns/hiberfil.txt -o "$tmp/hiberfil.tsv" "$tmp/disk.img"
-extras/carve-hiberfil -o "$tmp/ram.bin" "$tmp/disk.img" "$tmp/hiberfil.tsv" >"$tmp/carve.log"
-expect carve.log "1 blocks decompressed"
-./walletscan -q -P -p patterns/web-wallet.txt -o "$tmp/ram.tsv" "$tmp/ram.bin"
-expect ram.tsv '{"sharedKey":"55555555-6666-7777-8888-999999999999"}'
+# Hibernation file remnants are decompressed and their RAM scanned, with hits at the block's offset.
+expect disk.tsv "41943040	blockchain_sharedkey"
+expect disk.tsv "41943040	hiberfil_block	1 pages, 4096 bytes of RAM"
+expect report/report.txt "at disk @ byte 41943040 (hibernation file RAM)"
+expect disk.tsv "46137144	wif_compressed	KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU75NBY2dKG"
+expect disk.tsv "46137144	hiberfil_block	2 pages, 8192 bytes of RAM"
+./walletscan -q -P -p patterns/web-wallet.txt -o "$tmp/ram.tsv" "$tmp/disk.img"
+expect ram.tsv '41943040	web_wallet	1	{"sharedKey":"55555555-6666-7777-8888-999999999999"}'
 
 # Keys inside archives.
 extras/unpack-archives -o "$tmp/unpacked" "$tmp/archives" >/dev/null

@@ -253,9 +253,13 @@ def load_hits(paths):
                 parts = line.rstrip("\n").split("\t", 2)
                 if len(parts) != 3 or not parts[0].isdigit():
                     continue
+                if parts[1] == "hiberfil_block":   # its hits are in hibernation file RAM
+                    HIBER_BLOCKS.add((source, int(parts[0])))
+                    continue
                 h = Hit(source, int(parts[0]), sys.intern(parts[1]), same.setdefault(parts[2], parts[2]))
-                if (h.source, h.off, h.type) not in seen:   # overlapping re-scans
-                    seen.add((h.source, h.off, h.type))
+                # overlapping re-scans; a hibernation block's hits all share its offset, so the payload counts too
+                if (h.source, h.off, h.type, h.payload) not in seen:
+                    seen.add((h.source, h.off, h.type, h.payload))
                     hits.append(h)
     order = {p: i for i, p in enumerate(dict.fromkeys(h.source for h in hits))}
     hits.sort(key=lambda h: (order[h.source], h.off, h.type))
@@ -276,8 +280,11 @@ def ctx(h):
     return int(pos), re.sub(rb"\\x([0-9a-f]{2})", lambda m: bytes([int(m.group(1), 16)]), b)
 
 
+HIBER_BLOCKS = set()   # (source, offset) of hibernation blocks whose RAM had hits
+
+
 def where(h):
-    return f"{h.source} @ byte {h.off}"
+    return f"{h.source} @ byte {h.off}" + (" (hibernation file RAM)" if (h.source, h.off) in HIBER_BLOCKS else "")
 
 
 # ---- report helpers -------------------------------------------------------
