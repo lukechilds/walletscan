@@ -409,18 +409,19 @@ def analyse_bdb(hits, rep, passwords):
         rep.add(f"[ckey record, encrypted] address {address(pb)}  at {where(h)}")
     for (s, source), n in names.items():
         rep.add(f"[address book name] {s}  in {source} x{n}")
-    master = None
+    masters = []
     for (ck, salt, it), h in mkeys.items():
         rep.add(f"[mkey] encrypted master key, {it} iterations, at {where(h)}")
         found = first_password(lambda pws: mkey_password(ck, salt, it, pws), passwords, it)
         if found:
             pw, master = found
+            masters.append(master)
             rep.add(f"    -> DECRYPTED with password {pw!r}")
             rep.secret(f"wallet_master_key\t{master.hex()}\tpassword={pw!r}\t{where(h)}")
         else:
             rep.add(f"    -> none of the {len(passwords)} passwords worked")
-    if master:
-        decrypt_ckeys(hits, master, rep)
+    if masters:
+        decrypt_ckeys(hits, list(dict.fromkeys(masters)), rep)
     rep.summary["bdb_key_records"] = len(pubs)
     rep.summary["bdb_ckey_records"] = len(cpubs)
     rep.summary["bdb_mkeys"] = len(mkeys)
@@ -442,7 +443,8 @@ def mkey_password(ck, salt, it, passwords):
     return None
 
 
-def decrypt_ckeys(hits, master, rep):
+def decrypt_ckeys(hits, masters, rep):
+    """Each wallet has its own master key, and the disk may hold several wallets: try them all."""
     for h in hits:
         if h.type != "bdb_ckey":
             continue
@@ -451,15 +453,22 @@ def decrypt_ckeys(hits, master, rep):
         pt = parse_pub(pb)
         if pt is None:
             continue
-        iv = sha256d(pb)[:16]
+        k = ckey_secret(raw, pt, sha256d(pb)[:16], masters)
+        if k:
+            rep.add(f"    [ckey decrypted] address {address(pb)}")
+            rep.secret(f"ckey_decrypted\t{wif(k, len(pb) == 33)}\t{address(pb)}\t{where(h)}")
+
+
+def ckey_secret(raw, pt, iv, masters):
+    """The private key in a ckey record's value, or None if none of the master keys opens it."""
+    for master in masters:
         # lookahead: a stray 0x30 just before the real value mustn't swallow it
         for m in re.finditer(rb"(?=\x30(.{48}))", raw, re.S):
             plain = AES.new(master, AES.MODE_CBC, iv).decrypt(m.group(1))
             k = int.from_bytes(plain[:32], "big")
             if plain[32:] == b"\x10" * 16 and 0 < k < N and pubkey(k) == pt:
-                rep.add(f"    [ckey decrypted] address {address(pb)}")
-                rep.secret(f"ckey_decrypted\t{wif(k, len(pb) == 33)}\t{address(pb)}\t{where(h)}")
-                break
+                return k
+    return None
 
 
 BIP39 = find_wordlist("bip39-english.txt")

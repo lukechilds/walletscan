@@ -106,6 +106,20 @@ def electrum28_file(wallet, password):
     return base64.b64encode(data + hmac.new(key[32:], data, hashlib.sha256).digest())
 
 
+def core_encrypted(k, password, seed):
+    """A Bitcoin Core wallet's mkey record and one ckey record holding private key k."""
+    rnd = random.Random(seed)
+    master, salt, it = rnd.randbytes(32), rnd.randbytes(8), 1000
+    d = hashlib.sha512(password.encode() + salt).digest()
+    for _ in range(it - 1):
+        d = hashlib.sha512(d).digest()
+    ck = AES.new(d[:32], AES.MODE_CBC, d[32:48]).encrypt(master + b"\x10" * 16)
+    mkey = b"\x04mkey\x01\x00\x00\x00" + b"\x30" + ck + b"\x08" + salt + bytes(4) + struct.pack("<I", it) + b"\x00"
+    pub = wa.ser(wa.pubkey(k), True)
+    secret = AES.new(master, AES.MODE_CBC, wa.sha256d(pub)[:16]).encrypt(k.to_bytes(32, "big") + b"\x10" * 16)
+    return mkey + b"\x00" * 64 + b"\x04ckey\x21" + pub + b"\x00" * 8 + b"\x30" + secret
+
+
 def xpress_block(page):
     """One hiberfil.sys Xpress block holding a single page, all literals."""
     assert len(page) == 4096
@@ -147,6 +161,9 @@ def main():
     # Word runs that pass the BIP39 checksum by chance and must not be reported (seen on real disks).
     plant(14 << 20, b"\n" + b"pause\r\n" * 19)
     plant(15 << 20, b"\nMake sure you only ask someone you trust, because that person will have access\n")
+    # Two encrypted Bitcoin Core wallets with different passwords and master keys.
+    plant(16 << 20, core_encrypted(2, "hunter7", 7))
+    plant(17 << 20, core_encrypted(3, "hunter8", 8))
     page = b'{"sharedKey":"55555555-6666-7777-8888-999999999999"}'.ljust(4096, b" ")
     plant(40 << 20, xpress_block(page))
 

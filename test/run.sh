@@ -32,7 +32,7 @@ python3 test/make-image.py "$tmp/disk.img" "$tmp/archives"
 
 # Full scan with the footprint patterns, two threads.
 ./walletscan -q -j 2 -p patterns/footprint.txt -o "$tmp/disk.tsv" "$tmp/disk.img"
-./walletscan-analyze -o "$tmp/report" -p wrong -p hunter2 -p hunter3 -p hunter4 -p hunter5 -p hunter6 "$tmp/disk.tsv" >/dev/null
+./walletscan-analyze -o "$tmp/report" -p wrong -p hunter2 -p hunter3 -p hunter4 -p hunter5 -p hunter6 -p hunter7 -p hunter8 "$tmp/disk.tsv" >/dev/null
 expect report/report.txt "[wif_uncompressed] address 1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm"
 expect disk.tsv "wif_compressed_u16	KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU73sVHnoWn"
 expect report/report.txt "[wif_compressed] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH"
@@ -60,6 +60,8 @@ expect report/report.txt "-> Electrum xprv DECRYPTED with 'hunter5'"
 expect report/report.txt "-> Electrum seed DECRYPTED with 'hunter5'"
 expect report/report.txt "[Electrum 2.8+ encrypted wallet] at disk @ byte 13631488"
 expect report/report.txt "-> DECRYPTED with 'hunter6'"
+expect report/secrets.txt "ckey_decrypted	KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU74NMTptX4	1cMh228HTCiwS8ZsaakH8A8wze1JR5ZsP"
+expect report/secrets.txt "ckey_decrypted	KwDiBf89QgGbjEhKnhXJuH7LrciVrZi3qYjgd9M7rFU74sHUHy8S	1CUNEBjYrCn2y1SdiUMohaKUi4wpP326Lb"
 
 # Single thread, a byte range, and patterns only (no built-in detectors).
 echo "1048576 2097152" >"$tmp/ranges"
