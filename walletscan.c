@@ -351,8 +351,8 @@ static void scan_sigs_scalar(const uint8_t *buf, size_t from, size_t len, uint64
 #define TEDDY_LEN 4
 static uint8_t teddy_lo[TEDDY_LEN][16], teddy_hi[TEDDY_LEN][16];
 
-/* 0: plain C, 1: 16 bytes at a time (NEON, SSSE3), 2: 32 bytes at a time (AVX2). WALLETSCAN_NO_SIMD=1
-   forces 0; the tests check both find the same hits. */
+/* For the signatures and base58: 0 plain C, 1 16 bytes at a time (NEON, SSSE3), 2 32 bytes at a time
+   (AVX2). WALLETSCAN_NO_SIMD=1 forces 0; the tests check both find the same hits. */
 static int simd;
 
 /* Rough share of each byte value on a disk, to keep buckets from matching common bytes. */
@@ -365,6 +365,7 @@ static double byte_weight(unsigned b)
     return 1;
 }
 
+/* Roughly how often bucket `bit` would let a position through: lower is better. */
 static double teddy_cost(uint8_t lo[TEDDY_LEN][16], uint8_t hi[TEDDY_LEN][16], uint8_t bit)
 {
     double cost = 1;
@@ -645,11 +646,12 @@ static inline uint64_t b58_mask64(const uint8_t *p)
     static const uint8_t bitv[16] = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
     const uint8x16_t lo = vld1q_u8(b58_lo), hi = vld1q_u8(b58_hi), low = vdupq_n_u8(15), bits = vld1q_u8(bitv);
     uint8x16_t c[4];
-    for (int q = 0; q < 4; q++) {
+    for (int q = 0; q < 4; q++) {   /* each base58 byte keeps its own bit of a byte... */
         uint8x16_t v = vld1q_u8(p + 16 * q);
         uint8x16_t t = vandq_u8(vqtbl1q_u8(lo, vandq_u8(v, low)), vqtbl1q_u8(hi, vshrq_n_u8(v, 4)));
         c[q] = vandq_u8(vtstq_u8(t, t), bits);
     }
+    /* ...and adding neighbours three times packs 64 bytes into 64 bits */
     uint8x16_t m = vpaddq_u8(vpaddq_u8(c[0], c[1]), vpaddq_u8(c[2], c[3]));
     return vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(m, m)), 0);
 }
@@ -682,6 +684,7 @@ static uint64_t b58_mask_tail(const uint8_t *buf, size_t i, size_t len)
 
 SIMD_FN static void scan_b58_ascii_simd(const uint8_t *buf, size_t len, uint64_t base, uint64_t own_lo, uint64_t own_hi)
 {
+    _Static_assert(B58_MIN == 22, "the shifts below find 22 in a row");
     size_t done = 0;   /* runs before here are reported */
     uint64_t m = len >= 64 ? b58_mask64(buf) : b58_mask_tail(buf, 0, len);
     for (size_t i = 0; i < len; i += 64) {
