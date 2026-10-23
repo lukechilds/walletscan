@@ -3,7 +3,7 @@
 Score the benchmark results in <work dir> and print the README tables.
 
   ✅  the key, seed or decrypted wallet is in the tool's output
-  🟡  the wallet or key was found but not opened
+  🟡  the wallet or key was found but not opened, or only some of its keys
   ❌  missed
 """
 import glob
@@ -180,22 +180,16 @@ def detection(times):
             res, counts = scores["live"][t]
             n = counts.get(name)
             if name in CORE and n is not None:
-                cells.append(cell("y" if n else "n", f"{n}/100" if n else None))
+                total = len(core_sets[CORE[name]])
+                cells.append(cell("y" if n == total else "p" if n else "n", f"{n}/{total}" if n else None))
             elif name == "bitcoin-core-encrypted-wallet.dat" and n:
                 cells.append(cell("y", f"{n} keys"))
             else:
                 cells.append(cell(res[name]))
         print(f"| {label} | " + " | ".join(cells) + " |")
-    cells = []
-    for t in TOOLS:
-        live = sum(v != "n" for v in scores["live"][t][0].values())
-        gone = sum(v != "n" for v in scores["deleted"][t][0].values())
-        cells.append(f"{gone} of {live}" if live else "–")
-        if gone == live and live:
-            cells[-1] = f"✅ all {live}"
-        elif live:
-            cells[-1] = f"{'❌' if gone == 0 else '🟡'} {gone} of {live}"
-    print("| **Still found after the files are deleted** | " + " | ".join(cells) + " |")
+    for s, label in (("live", "Found"), ("deleted", "Found after the files are deleted")):
+        found = [sum(v != "n" for v in scores[s][t][0].values()) for t in TOOLS]
+        print(f"| **{label}** | " + " | ".join(f"{n} of {len(ROWS)}" for n in found) + " |")
     if times:
         print("| **Time to search a 3.5 GiB disk** | " + " | ".join(times.get(t, "–") for t in TOOLS) + " |")
 
