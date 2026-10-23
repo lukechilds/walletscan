@@ -257,7 +257,7 @@ On a real disk expect thousands of blocks and hundreds of MiB of RAM. Some "bloc
 
 ## Security
 
-`secrets.txt` holds private keys. Keep it on an encrypted disk, delete it when you're done and move any coins you find to a new wallet. Never paste keys into a website.
+`secrets.txt` holds private keys. Keep it somewhere safe and move any coins you find to a new wallet.
 
 Only scan disks you own or have permission to examine.
 
