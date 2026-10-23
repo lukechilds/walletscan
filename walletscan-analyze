@@ -993,9 +993,13 @@ def analyse_footprint(hits, rep):
     rep.add(f"{len(guids)} wallet-ID-shaped GUIDs near \"blockchain\":")
     for g, sources in sorted(guids.items()):
         rep.add(f"    {g}  ({', '.join(sorted(sources))})")
-    pattern_types = sorted({h.type.removesuffix("_u16") for h in hits if not h.type.startswith(BUILTIN_TYPES)})
+    by_kind = collections.defaultdict(list)
+    for h in hits:
+        if not h.type.startswith(BUILTIN_TYPES):
+            by_kind[h.type.removesuffix("_u16")].append(h)
+    pattern_types = sorted(by_kind)
     for kind in pattern_types:
-        hs = [h for h in hits if h.type.removesuffix("_u16") == kind]
+        hs = by_kind[kind]
         rep.add(f"[{kind}] {len(hs)} hits")
         uniq = {}
         for h in hs:
@@ -1007,7 +1011,7 @@ def analyse_footprint(hits, rep):
             rep.add(f"    {h.source}@{h.off}: {snippet}")
     rep.summary["addresses"] = sorted(addrs)
     rep.summary["blockchain_info_guids"] = sorted(guids)
-    rep.summary["pattern_hits"] = {k: sum(1 for h in hits if h.type.removesuffix("_u16") == k) for k in pattern_types}
+    rep.summary["pattern_hits"] = {k: len(by_kind[k]) for k in pattern_types}
 
 
 def main():
