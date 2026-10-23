@@ -77,8 +77,8 @@ $ walletscan-analyze -P passwords.txt test-disk.tsv
 Full report: walletscan-report/report.txt
 
 [wif_uncompressed] address 1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm  at test-disk @ byte 1048581
-[zprv] extended private key at test-disk @ byte 11534342
 [wif_compressed] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH  at test-disk @ byte 2097152
+[zprv] extended private key at test-disk @ byte 11534342
 [der] VERIFIED key, address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH  at test-disk @ byte 3145774
 [key record] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH  at test-disk @ byte 3145728
 [bip39] 12-word phrase at test-disk @ byte 10485760
@@ -89,15 +89,15 @@ Full report: walletscan-report/report.txt
 [electrum_keystore] 1 hits, 1 distinct
     -> Electrum xprv DECRYPTED with 'hunter5'
 [electrum_encrypted] 2 hits, 2 distinct
-[openssl/MultiBit backup] at test-disk @ byte 9437184
-    -> DECRYPTED with 'hunter4'
-    [backup key] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH
 [blockchain.info wallet backup] at test-disk @ byte 6291510
     -> DECRYPTED with 'hunter2'
     [blockchain.info key] address 1EHNa6Q4Jz2uvNExL497mE43ikXhwF6kZm
 [blockchain.info wallet backup] at test-disk @ byte 8388608
     -> DECRYPTED with 'hunter3'
     [blockchain.info key] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH
+[openssl/MultiBit backup] at test-disk @ byte 9437184
+    -> DECRYPTED with 'hunter4'
+    [backup key] address 1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH
 [Electrum 2.8+ encrypted wallet] at test-disk @ byte 13631488
     -> DECRYPTED with 'hunter6'
     -> Electrum seed DECRYPTED with 'hunter6'

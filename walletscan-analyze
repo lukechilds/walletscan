@@ -243,6 +243,8 @@ Hit = collections.namedtuple("Hit", "source off type payload")
 
 
 def load_hits(paths):
+    """Hits from walletscan's TSV files, in file then offset order: walletscan's threads write them in whatever
+    order they finish, and the report shouldn't depend on that."""
     hits, seen, same = [], set(), {}   # same: one copy of each payload (a disk has many copies of the same blob)
     for path in paths:
         source = os.path.basename(path).rsplit(".", 1)[0]
@@ -255,6 +257,8 @@ def load_hits(paths):
                 if (h.source, h.off, h.type) not in seen:   # overlapping re-scans
                     seen.add((h.source, h.off, h.type))
                     hits.append(h)
+    order = {p: i for i, p in enumerate(dict.fromkeys(h.source for h in hits))}
+    hits.sort(key=lambda h: (order[h.source], h.off, h.type))
     return hits
 
 
