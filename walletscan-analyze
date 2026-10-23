@@ -408,16 +408,11 @@ def analyse_bdb(hits, rep, passwords):
     master = None
     for (ck, salt, it), h in mkeys.items():
         rep.add(f"[mkey] encrypted master key, {it} iterations, at {where(h)}")
-        for pw in passwords:
-            d = hashlib.sha512(pw.encode() + salt).digest()
-            for _ in range(it - 1):
-                d = hashlib.sha512(d).digest()
-            plain = AES.new(d[:32], AES.MODE_CBC, d[32:48]).decrypt(ck)
-            if plain[32:] == b"\x10" * 16:
-                rep.add(f"    -> DECRYPTED with password {pw!r}")
-                rep.secret(f"wallet_master_key\t{plain[:32].hex()}\tpassword={pw!r}\t{where(h)}")
-                master = plain[:32]
-                break
+        found = first_password(lambda pws: mkey_password(ck, salt, it, pws), passwords, it)
+        if found:
+            pw, master = found
+            rep.add(f"    -> DECRYPTED with password {pw!r}")
+            rep.secret(f"wallet_master_key\t{master.hex()}\tpassword={pw!r}\t{where(h)}")
         else:
             rep.add(f"    -> none of the {len(passwords)} passwords worked")
     if master:
@@ -428,6 +423,19 @@ def analyse_bdb(hits, rep, passwords):
     rep.summary["bdb_address_names"] = len(names)
     if not (pubs or cpubs or mkeys or names):
         rep.add("none")
+
+
+def mkey_password(ck, salt, it, passwords):
+    """(password, master key) for the first password that decrypts a Bitcoin Core master key, or None."""
+    sha512 = hashlib.sha512
+    for pw in passwords:
+        d = sha512(pw.encode() + salt).digest()
+        for _ in range(it - 1):
+            d = sha512(d).digest()
+        plain = AES.new(d[:32], AES.MODE_CBC, d[32:48]).decrypt(ck)
+        if plain[32:] == b"\x10" * 16:
+            return pw, plain[:32]
+    return None
 
 
 def decrypt_ckeys(hits, master, rep):
@@ -835,11 +843,29 @@ def fork_map(fn, items, chunksize=1):
         return pool.map(_fork_call, range(len(items)), chunksize=chunksize)
 
 
+def first_password(try_some, passwords, cost):
+    """try_some(passwords) returns the first that works (with what it opened) or None. With enough work
+    (cost: roughly hash rounds per password), try slices of the list on every CPU, keeping its order."""
+    cpus = os.cpu_count() or 1
+    if cpus < 2 or len(passwords) < 2 or len(passwords) * cost < 2_000_000 or \
+            "fork" not in multiprocessing.get_all_start_methods():
+        return try_some(passwords)
+    global _fork_work
+    n = -(-len(passwords) // (4 * cpus))
+    _fork_work = (try_some, [passwords[i:i + n] for i in range(0, len(passwords), n)])   # before the fork
+    with multiprocessing.get_context("fork").Pool() as pool:
+        for found in pool.imap(_fork_call, range(len(_fork_work[1]))):
+            if found:
+                return found
+    return None
+
+
 def crack_all(blobs, passwords):
-    """crack_blob for each (data, before), on every CPU when there's enough to do."""
-    if len(blobs) * len(passwords) < 5000:
-        return [crack_blob(data, before, passwords) for data, before in blobs]
-    return fork_map(lambda b: crack_blob(*b, passwords), blobs, chunksize=64)
+    """crack_blob for each (data, before), on every CPU when there's enough to do: across blobs when
+    there are many, across the password list when there are few."""
+    if len(blobs) >= 4 * (os.cpu_count() or 1) and len(blobs) * len(passwords) >= 5000:
+        return fork_map(lambda b: crack_blob(*b, passwords), blobs, chunksize=64)
+    return [first_password(lambda pws: crack_blob(data, before, pws), passwords, 2000) for data, before in blobs]
 
 
 def analyse_encrypted(hits, rep, passwords):
