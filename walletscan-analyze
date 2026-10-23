@@ -71,29 +71,43 @@ G = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
      0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
 
 
-def _add(p, q):
-    if p is None:
-        return q
-    if q is None:
-        return p
-    if p[0] == q[0] and (p[1] + q[1]) % P == 0:
-        return None
-    if p == q:
-        lam = 3 * p[0] * p[0] * pow(2 * p[1], -1, P) % P
-    else:
-        lam = (q[1] - p[1]) * pow(q[0] - p[0], -1, P) % P
-    x = (lam * lam - p[0] - q[0]) % P
-    return x, (lam * (p[0] - x) - p[1]) % P
+def _double(p):
+    """Jacobian (X, Y, Z) point doubling on y^2 = x^3 + 7; Z = 0 is the point at infinity."""
+    x, y, z = p
+    if not y:
+        return 0, 1, 0
+    s, m = 4 * x * y * y % P, 3 * x * x % P
+    x3 = (m * m - 2 * s) % P
+    return x3, (m * (s - x3) - 8 * pow(y, 4, P)) % P, 2 * y * z % P
+
+
+def _add_affine(p, q):
+    """Jacobian point p plus affine point q."""
+    x1, y1, z1 = p
+    if not z1:
+        return q[0], q[1], 1
+    zz = z1 * z1 % P
+    h, r = (q[0] * zz - x1) % P, (q[1] * z1 * zz - y1) % P
+    if not h:
+        return _double(p) if not r else (0, 1, 0)
+    hh = h * h % P
+    hhh, v = h * hh % P, x1 * hh % P
+    x3 = (r * r - hhh - 2 * v) % P
+    return x3, (r * (v - x3) - y1 * hhh) % P, z1 * h % P
 
 
 def mul(pt, k):
-    r, q = None, pt
-    while k:
-        if k & 1:
-            r = _add(r, q)
-        q = _add(q, q)
-        k >>= 1
-    return r
+    """k * pt for an affine point (None for the point at infinity). Jacobian coordinates, so there's
+    one modular inverse at the end instead of one per step."""
+    r = (0, 1, 0)
+    for bit in bin(k)[2:] if k > 0 else "":
+        r = _double(r)
+        if bit == "1":
+            r = _add_affine(r, pt)
+    if not r[2]:
+        return None
+    zi = pow(r[2], -1, P)
+    return r[0] * zi * zi % P, r[1] * zi * zi * zi % P
 
 
 def pubkey(k):
