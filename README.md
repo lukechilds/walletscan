@@ -40,7 +40,6 @@ Examples:
   $ walletscan -o hits.tsv /dev/sdb
   $ walletscan -o hits.tsv old-laptop.img
   $ walletscan -j 1 -p patterns/footprint.txt -o hits.tsv /dev/disk4
-  $ walletscan -P -p patterns/hiberfil.txt -o hiberfil.tsv disk.img
 ```
 
 ```
@@ -193,12 +192,11 @@ Adding patterns costs very little: the scanner matches all of them in a single p
 These are included in [`patterns/`](patterns):
 
 - `footprint.txt` block explorer and web wallet URLs, `bitcoin:` URIs, exchanges, wallet software, vanitygen output. Answers "where did my coins go?" when the keys are gone.
-- `web-wallet.txt` web wallet structures in RAM, for memory dumps and carved hibernation files.
-- `hiberfil.txt` Windows hibernation file remnants, use with `-P` and `carve-hiberfil`.
+- `web-wallet.txt` web wallet structures in RAM, for memory dumps, swap and hibernation files.
 
 ## Extras
 
-Two helpers in [`extras/`](extras) for data a raw scan can't read.
+A helper in [`extras/`](extras) for data a raw scan can't read.
 
 ### unpack-archives
 
@@ -224,23 +222,6 @@ old-laptop/Desktop/seed.7z :: seed.txt	(byte 0 of 94)
 
 Handles zip, rar, 7z, tar, gz, bz2, xz, Office/OpenDocument files and PDF streams. rar and 7z need `7z` or `unar`.
 
-### carve-hiberfil
-
-Windows XP to 7 compress RAM into `hiberfil.sys` when hibernating. Old hibernation files leave thousands of compressed blocks of RAM in free space, which can include a wallet that was open (and decrypted) in a browser at the time. `carve-hiberfil` decompresses them so they can be scanned.
-
-```
-$ walletscan -P -p patterns/hiberfil.txt -o hiberfil.tsv test-disk.img
-Done: scanned 48.0 MiB in 0s, 1 hits
-
-$ carve-hiberfil -o ram.bin test-disk.img hiberfil.tsv
-Done: 1 blocks decompressed, 0 unusable, 4.0 KiB of RAM written to ram.bin
-
-$ walletscan -p patterns/web-wallet.txt -p patterns/footprint.txt -o ram.tsv ram.bin
-Done: scanned 4.0 KiB in 0s, 2 hits
-```
-
-On a real disk expect thousands of blocks and hundreds of MiB of RAM. Some "blocks" are the signature appearing inside a program, they fail to decompress and are counted as unusable. Windows 8 and later use a different hibernation format that isn't supported.
-
 ## Tips
 
 - **Image failing disks first.** Don't hammer a dying disk with scans, copy it once with [`ddrescue`](https://www.gnu.org/software/ddrescue/) and scan the image.
@@ -258,7 +239,7 @@ On a real disk expect thousands of blocks and hundreds of MiB of RAM. Some "bloc
 
 ## Security
 
-`secrets.txt` holds private keys, and so do the scan's hits file and anything the extras unpack. Keep them somewhere safe and move any coins you find to a new wallet.
+`secrets.txt` holds private keys, and so do the scan's hits file and anything `unpack-archives` unpacks. Keep them somewhere safe and move any coins you find to a new wallet.
 
 Only scan disks you own or have permission to examine.
 
@@ -274,7 +255,7 @@ make test
 sudo make install
 ```
 
-The scanner needs a C compiler and nothing else. `walletscan-analyze` and the extras need Python 3 and `pycryptodome` (`pip install pycryptodome`). Installed pattern files live in `/usr/local/share/walletscan/patterns`.
+The scanner needs a C compiler and nothing else. `walletscan-analyze` and `unpack-archives` need Python 3 and `pycryptodome` (`pip install pycryptodome`). Installed pattern files live in `/usr/local/share/walletscan/patterns`.
 
 ### Docker
 

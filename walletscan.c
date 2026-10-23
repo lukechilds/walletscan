@@ -1411,8 +1411,7 @@ static void show_help(void)
            "Examples:\n"
            "  $ walletscan -o hits.tsv /dev/sdb\n"
            "  $ walletscan -o hits.tsv old-laptop.img\n"
-           "  $ walletscan -j 1 -p patterns/footprint.txt -o hits.tsv /dev/disk4\n"
-           "  $ walletscan -P -p patterns/hiberfil.txt -o hiberfil.tsv disk.img\n");
+           "  $ walletscan -j 1 -p patterns/footprint.txt -o hits.tsv /dev/disk4\n");
 }
 
 /* "12.3 GiB", "456.7 MiB", ... */

@@ -1,5 +1,5 @@
 # Web wallet structures, e.g. a decrypted blockchain.info wallet in browser
-# memory, swap or a hibernation file. Use on RAM dumps / carved hiberfil data.
+# memory, swap or a hibernation file (whose RAM walletscan decompresses and scans).
 #
 # Format: name<TAB>literal (\xNN escapes allowed). UTF-16LE variants are added
 # automatically as <name>_u16.

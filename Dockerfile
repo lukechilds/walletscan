@@ -11,7 +11,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 python3-pycryptodome 7zip unar \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/walletscan /usr/local/bin/
-COPY walletscan-analyze extras/carve-hiberfil extras/unpack-archives /usr/local/bin/
+COPY walletscan-analyze extras/unpack-archives /usr/local/bin/
 COPY wordlists /usr/local/share/walletscan/wordlists
 COPY patterns /usr/local/share/walletscan/patterns
 WORKDIR /usr/local/share/walletscan
