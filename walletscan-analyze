@@ -735,14 +735,20 @@ def blockchain_keys(wallet, h, rep, passwords):
     second = None
     if wallet.get("double_encryption"):
         n = (wallet.get("options") or {}).get("pbkdf2_iterations")
-        tries = [(pw, it, mode) for pw in passwords for it in dict.fromkeys([n or 10, 10, 1])
-                 for mode in (AES.MODE_CBC, AES.MODE_OFB)]
-        for k in wallet.get("keys", [])[:1]:
-            for pw, it, mode in tries:
-                if blockchain_second(k.get("priv", ""), shared, pw, it, mode, k.get("addr")):
-                    second = (pw, it, mode)
-                    rep.add(f"    -> second password is {pw!r}")
-                    break
+
+        def second_password(pws):   # (password, iterations, mode) that opens the first key
+            k = wallet["keys"][0]
+            for pw in pws:
+                for it in dict.fromkeys([n or 10, 10, 1]):
+                    for mode in (AES.MODE_CBC, AES.MODE_OFB):
+                        if blockchain_second(k.get("priv", ""), shared, pw, it, mode, k.get("addr")):
+                            return pw, it, mode
+            return None
+
+        if wallet.get("keys"):
+            second = first_password(second_password, passwords, 2 * (n or 10) + 22)
+            if second:
+                rep.add(f"    -> second password is {second[0]!r}")
         if not second:
             rep.add(f"    -> has a second password, none of the {len(passwords)} passwords worked")
             return
