@@ -137,7 +137,9 @@ walletscan compared with the most popular open source tools for finding lost Bit
 
 Each tool searches a 64 MiB disk with one of each wallet and key type on it, given the passwords, then the same disk after all the files are deleted. walletfinder only reads files, so it gets the files instead. Speed is measured on the 3.5 GiB [Ubuntu 24.04 cloud image](https://cloud-images.ubuntu.com/releases/noble/release/) on an M4 Max.
 
-✅ the key, seed or decrypted wallet is in the output, 🟡 found but not opened, or only some of its keys, ❌ missed.
+- ✅ the key, seed or decrypted wallet is in the output
+- 🟡 found but not opened, or only some of its keys
+- ❌ missed
 
 | Test file | walletscan | pywallet | keyhunter | walletfinder |
 |---|---|---|---|---|
