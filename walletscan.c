@@ -313,9 +313,12 @@ static void load_patterns(const char *path)
  */
 static uint8_t prefix2[65536 / 8];
 static size_t *by_first[256], nby_first[256];
+static uint16_t *by_first2[65536];   /* signatures by first two bytes (one-byte ones under every second byte) */
+static uint16_t nby_first2[65536];
 
 static void index_sigs(void)
 {
+    if (nsigs > 65535) { fprintf(stderr, "Error: too many patterns (max 65535)\n"); exit(1); }
     for (size_t k = 0; k < nsigs; k++) {
         const uint8_t *p = (const uint8_t *)sigs[k].pat;
         if (sigs[k].len == 0) continue;
@@ -323,6 +326,8 @@ static void index_sigs(void)
             if (sigs[k].len > 1 && second != p[1]) continue;
             unsigned key = p[0] | second << 8;
             prefix2[key >> 3] |= 1 << (key & 7);
+            by_first2[key] = realloc(by_first2[key], (nby_first2[key] + 1) * sizeof(uint16_t));
+            by_first2[key][nby_first2[key]++] = (uint16_t)k;
         }
         by_first[p[0]] = realloc(by_first[p[0]], (nby_first[p[0]] + 1) * sizeof(size_t));
         by_first[p[0]][nby_first[p[0]]++] = k;
@@ -334,8 +339,9 @@ static void sig_check(const uint8_t *buf, size_t len, size_t i, uint64_t base, u
 {
     uint64_t off = base + i;
     if (off < own_lo || off >= own_hi) return;
-    for (size_t j = 0; j < nby_first[buf[i]]; j++) {
-        const signature_t *s = &sigs[by_first[buf[i]][j]];
+    unsigned key = buf[i] | (i + 1 < len ? buf[i + 1] : 0) << 8;
+    for (size_t j = 0; j < nby_first2[key]; j++) {
+        const signature_t *s = &sigs[by_first2[key][j]];
         if (s->len > len - i || memcmp(buf + i, s->pat, s->len)) continue;
         size_t a = i > s->before ? i - s->before : 0;
         size_t b = i + s->len + s->after;
